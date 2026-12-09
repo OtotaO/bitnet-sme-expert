@@ -21,6 +21,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.api.endpoints import api_router
+from app.api.endpoints.openai_compat import router as openai_router
 from app.auth import require_role
 from app.bootstrap import register_experts
 from app.config import settings
@@ -98,6 +99,8 @@ setup_error_handling(app)
 app.middleware("http")(LoggingMiddleware())
 
 app.include_router(api_router, prefix=settings.API_PREFIX)
+# OpenAI-compatible surface at the conventional /v1 root (base_url=http://host/v1).
+app.include_router(openai_router, prefix="/v1")
 
 
 # ---------------------------------------------------------------------------

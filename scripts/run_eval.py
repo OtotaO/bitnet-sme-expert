@@ -5,7 +5,21 @@ selector and a LiteLLM model string. Each domain's result is printed as one
 JSON object on its own line on stdout, so the workflow can parse the output
 without re-running pytest or scraping logs:
 
-    {"domain": "math", "n": 12, "score": 0.83, "passed": true, "threshold": 0.6}
+    {"domain": "math", "split": "holdout", "metric": "sympy-equal", "n": 50,
+     "successes": 40, "score": 0.8, "ci95": [0.67, 0.89], "threshold": 0.6,
+     "gate": "point", "passed": true, "failures": [...]}
+
+Graders (see ``tests/eval/``):
+
+* ``--code-metric substring`` (default) checks the code for required tokens;
+  ``exec`` *runs* the generated code against committed assertions on the
+  ``code_exec`` holdout. ``exec`` executes model-written code in a resource-
+  limited subprocess on this machine, which is why it is an explicit opt-in.
+* ``--general-metric needle`` (default) matches gold needles as words;
+  ``judge`` asks an LLM judge (``DSPY_LM_JUDGE``).
+* ``--gate point`` (default) passes when the score meets the threshold;
+  ``lower`` requires the 95% Wilson *lower bound* to meet it — the honest gate
+  when you can afford the larger N it needs.
 
 Exit status:
 * 0 — every selected domain met its threshold
@@ -35,8 +49,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
 from app.llm import configure_dspy
-from tests.eval.loader import load_split
-from tests.eval.test_eval import code_metric, general_metric, math_metric, to_fraction
+from tests.eval.exec import code_exec_metric
+from tests.eval.judge import general_judge_metric
+from tests.eval.loader import DOMAIN_INPUTS, load_split
+from tests.eval.test_eval import code_metric, general_metric, math_metric
 
 logger = logging.getLogger("eval_runner")
 DEFAULT_THRESHOLDS = {"math": 0.6, "code": 0.6, "general": 0.7}
@@ -49,20 +65,32 @@ _PROGRAMS: dict[str, type[dspy.Module]] = {
     "code": CodeProgram,
     "general": GeneralProgram,
 }
-_METRICS: dict[str, Callable[..., float]] = {
-    "math": math_metric,
-    "code": code_metric,
-    "general": general_metric,
+# (dataset, metric, label) per domain and grader choice.
+_GRADERS: dict[str, dict[str, tuple[str, Callable[..., float], str]]] = {
+    "math": {"default": ("math", math_metric, "sympy-equal")},
+    "code": {
+        "substring": ("code", code_metric, "substring"),
+        "exec": ("code_exec", code_exec_metric, "exec"),
+    },
+    "general": {
+        "needle": ("general", general_metric, "needle"),
+        "judge": ("general", general_judge_metric, "llm-judge"),
+    },
 }
+_DEFAULT_GRADER = {"math": "default", "code": "substring", "general": "needle"}
 
 
-def _build(domain: str) -> tuple[dspy.Module, list[dspy.Example], Callable[..., float]]:
+def _build(
+    domain: str, grader: str | None = None
+) -> tuple[dspy.Module, list[dspy.Example], Callable[..., float], str, str]:
+    """Return ``(program, holdout examples, metric, metric label, dataset)``."""
     if domain not in _PROGRAMS:
         raise ValueError(f"unknown domain: {domain}")
-    return _PROGRAMS[domain](), load_split(domain, "holdout"), _METRICS[domain]
+    dataset, metric, label = _GRADERS[domain][grader or _DEFAULT_GRADER[domain]]
+    return _PROGRAMS[domain](), load_split(dataset, "holdout"), metric, label, dataset
 
 
-_ALL_ROLES = ("router", "math", "code", "general")
+_ALL_ROLES = ("router", "math", "code", "general", "judge")
 
 
 def _set_per_role_lm(domain: str, lm: str | None) -> None:
@@ -102,24 +130,51 @@ def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, flo
     return (max(0.0, center - half), min(1.0, center + half))
 
 
-def run_domain(domain: str, threshold: float, num_threads: int) -> dict[str, object]:
-    program, examples, metric = _build(domain)
+MAX_REPORTED_FAILURES = 25
+
+
+def run_domain(
+    domain: str,
+    threshold: float,
+    num_threads: int,
+    *,
+    grader: str | None = None,
+    gate: str = "point",
+) -> dict[str, object]:
+    program, examples, metric, label, dataset = _build(domain, grader)
     n = len(examples)
     evaluator = dspy.Evaluate(devset=examples, num_threads=num_threads, display_progress=False)
-    score = to_fraction(evaluator(program, metric=metric))
-    successes = round(score * n)  # metric is 0/1 per item, so this is exact
+    outcome = evaluator(program, metric=metric)
+    # Count from the per-item results rather than back-deriving from the rounded
+    # percentage; every metric here is 0/1 per item.
+    scores = [float(score or 0.0) for _example, _prediction, score in outcome.results]
+    successes = sum(1 for s in scores if s >= 1.0)
+    score = successes / n if n else 0.0
     lo, hi = wilson_interval(successes, n)
+    inputs = DOMAIN_INPUTS[dataset]
+    failures = [
+        str(getattr(example, inputs[0], ""))[:160]
+        for (example, _prediction, _score), s in zip(outcome.results, scores, strict=True)
+        if s < 1.0
+    ]
+    gated_value = lo if gate == "lower" else score
     return {
         "domain": domain,
         "split": "holdout",
+        "dataset": dataset,
+        "metric": label,
         "n": n,
+        "successes": successes,
         "score": round(score, 4),
-        # 95% Wilson interval — reported for transparency. The gate is on the
-        # point estimate; gating on the lower bound would need larger N (the
-        # interval at N=50 is wide). See docs/strategy.md goal 1.
+        # 95% Wilson interval. With --gate point the gate is on the point
+        # estimate and this is context; with --gate lower the gate is on ci95[0].
         "ci95": [round(lo, 4), round(hi, 4)],
         "threshold": threshold,
-        "passed": score >= threshold,
+        "gate": gate,
+        "passed": gated_value >= threshold,
+        # Which items failed (inputs only, truncated) — so a regression is
+        # debuggable from the CI artifact without re-running the eval.
+        "failures": failures[:MAX_REPORTED_FAILURES],
     }
 
 
@@ -155,7 +210,26 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=0.0,
         help="Sampling temperature pinned for a reproducible eval (default 0.0).",
     )
+    parser.add_argument(
+        "--code-metric",
+        choices=sorted(_GRADERS["code"]),
+        default=_DEFAULT_GRADER["code"],
+        help="'exec' runs the generated code against assertions (executes model-written code).",
+    )
+    parser.add_argument(
+        "--general-metric",
+        choices=sorted(_GRADERS["general"]),
+        default=_DEFAULT_GRADER["general"],
+        help="'judge' grades with an LLM judge (DSPY_LM_JUDGE) instead of needle matching.",
+    )
+    parser.add_argument(
+        "--gate",
+        choices=["point", "lower"],
+        default="point",
+        help="Gate on the point estimate, or on the 95%% Wilson lower bound.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    graders = {"math": None, "code": args.code_metric, "general": args.general_metric}
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     domains = ["math", "code", "general"] if args.domain == "all" else [args.domain]
@@ -169,7 +243,13 @@ def main(argv: Iterable[str] | None = None) -> int:
     for domain in domains:
         try:
             threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[domain]
-            result = run_domain(domain, threshold=threshold, num_threads=args.num_threads)
+            result = run_domain(
+                domain,
+                threshold=threshold,
+                num_threads=args.num_threads,
+                grader=graders[domain],
+                gate=args.gate,
+            )
         except Exception as exc:
             result = {
                 "domain": domain,

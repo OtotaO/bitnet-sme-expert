@@ -1,8 +1,8 @@
 """MCP server tests via the SDK's in-memory transport (no subprocess, no LM).
 
 ``list_experts`` exercises the full build → register → initialize path without
-any provider call, so it runs offline. ``ask_expert`` needs an LM and is covered
-by the eval harness instead.
+any provider call, so it runs offline. ``ask_expert`` runs against the offline
+mock LMs from ``conftest.py``.
 """
 
 from __future__ import annotations
@@ -43,3 +43,31 @@ async def test_list_experts_tool_runs_offline() -> None:
         assert not result.isError
         text = " ".join(getattr(b, "text", "") for b in result.content)
         assert "Expert" in text  # e.g. "Math Expert"
+
+
+async def test_ask_expert_routes_and_answers(mock_lms, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.mcp_server as server
+    from app.bootstrap import build_expert_service
+
+    monkeypatch.setattr(server, "_service", await build_expert_service(configure=False))
+    async with connect(mcp._mcp_server) as client:
+        await client.initialize()
+        routed = await client.call_tool("ask_expert", {"question": "Capital of Canada?"})
+        assert not routed.isError
+        assert "Ottawa" in routed.content[0].text
+        explicit = await client.call_tool("ask_expert", {"question": "6 * 7", "domain": "math"})
+        assert explicit.content[0].text.startswith("42")
+        bad = await client.call_tool("ask_expert", {"question": "hi", "domain": "poetry"})
+        assert "Unknown domain" in bad.content[0].text
+
+
+def test_cli_selects_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.mcp_server as server
+
+    calls: list[str] = []
+    monkeypatch.setattr(server.mcp, "run", lambda transport="stdio": calls.append(transport))
+    server.main([])
+    server.main(["--transport", "streamable-http", "--port", "9123"])
+    assert calls == ["stdio", "streamable-http"]
+    assert server.mcp.settings.port == 9123
+    assert server.mcp.settings.host == "127.0.0.1"  # loopback unless asked otherwise

@@ -58,13 +58,14 @@ make check              # lint (ruff + mypy) + unit tests (no LM)
 make test-eval          # RUN_EVAL=1 — needs an OPENAI_API_KEY
 uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini   # the CI gate, scored on holdout
 make optimize-math      # MIPROv2 light → writes eval/receipts/math-miprov2.json
-uv run dspy-sme-mcp     # MCP server over stdio ([mcp] extra)
+uv run dspy-sme-mcp     # MCP server over stdio ([mcp] extra); --transport streamable-http for HTTP
+make demo-offline       # full stack against a stand-in LLM, no keys
 ```
 
 Python 3.12+, `uv`-managed, single `pyproject.toml` + committed `uv.lock`.
 DSPy is pinned `>=3.2.1` (current stable; 3.3 is beta — don't adopt in CI).
 
-## Current state (2026-06-04) & next work
+## Current state (2026-12-09) & next work
 
 Done and on `main`: the eval gate (50-item holdouts, temp-0, Wilson CIs); a real
 +0.18 MIPROv2 math win; per-route auth + JWT hardening; persisted feedback;
@@ -73,14 +74,36 @@ execution-based code-eval harness (foundation); and a substrate-agnostic
 deployment story (HF Inference Providers / Modal vLLM / Modal SFT / local
 BitNet — all the same `openai/`-style provider slot; see `docs/deployment-modal-hf.md`).
 
+Added in v3.1 (all covered by offline tests; see `tests/test_api_e2e.py`):
+token streaming (`/api/v1/query/stream`, SSE); an OpenAI-compatible surface
+(`/v1/models`, `/v1/chat/completions`); per-request `max_tokens`/`temperature`/
+`top_p` actually applied and real token usage reported; `LMSpec.fallbacks` wired
+(`DSPY_LM_<ROLE>_FALLBACKS`); MCP over streamable HTTP; the **CI code gate on
+execution grading** over a 20/50 `code_exec` split with verified reference
+solutions; an opt-in LLM judge for `general`; opt-in Wilson-lower-bound gating
+(`--gate lower`); per-item failures in eval output.
+
+Not yet measured (no provider key in the session that built them — do not quote
+numbers for these until a receipt exists): the `exec` code score, the `needle`
+general score, any `judge` score, any `--gate lower` run.
+
 Open (tracked in **issue #19**), in rough priority:
-- Flip the **code gate onto execution grading** (`tests/eval/exec.py`) — needs an
-  opt-in CI exec job + expanding `tests/eval/datasets/code_exec.jsonl`.
-- **LLM-as-judge for `general`** (the substring metric still saturates at 1.00).
-- Gate on the **Wilson lower bound** rather than the point estimate (needs larger N).
-- Deeper **MCP** (HTTP/streamable transport, mounting), `make bitnet-demo` on
-  real hardware, `LMSpec.fallbacks` wiring.
+- Commit a **receipt for the exec-graded code baseline**, then compile against
+  it (`make optimize-code-exec`) — code finally has measurable headroom.
+- A **harder `general` gold set**: the questions are closed-book trivia and will
+  saturate under any grader, the judge included.
+- Make `--gate lower` the default once domains clear thresholds with margin.
+- Mount MCP inside the FastAPI app (needs an auth story), `make bitnet-demo` on
+  real hardware.
 - Prefer **GEPA** over MIPROv2 as gold sets grow (ICLR-2026 SOTA).
+- `mypy app` runs again (it was failing at import-mapping and reporting nothing);
+  it now surfaces ~60 real findings and is still advisory in CI.
+
+Testing without keys: `tests/conftest.py` provides `mock_lms` / `client`
+fixtures built on LiteLLM's `mock_response`, which keep the whole DSPy → LiteLLM
+→ adapter path real (streaming and usage included). `make demo-offline` does the
+same for a live server via `scripts/fake_llm_server.py`. Neither produces eval
+numbers.
 
 To enforce the `eval` required check, a maintainer runs `branch-protection.yml`
 (it mutates repo settings + needs `BRANCH_PROTECTION_TOKEN`).
@@ -91,9 +114,11 @@ To enforce the `eval` required check, a maintainer runs `branch-protection.yml`
 app/main.py            FastAPI app + lifespan        app/bootstrap.py   shared expert-service construction
 app/auth.py            per-route auth (require_role) app/limiter.py     shared SlowAPI limiter
 app/llm.py             per-role LM routing (LiteLLM) app/mcp_server.py  MCP server (dspy-sme-mcp)
-app/dspy_modules/      signatures + Modules          app/experts/       API-contract wrappers
+app/dspy_modules/      signatures + Modules          app/experts/       API-contract wrappers (+ streaming)
+app/api/endpoints/     core.py (query/stream/collab) openai_compat.py   /v1 OpenAI-compatible surface
 scripts/run_eval.py    the CI eval gate (holdout)    scripts/optimize.py MIPROv2/GEPA + receipts
 scripts/bitnet_*.sh    local 1-bit serve/demo        scripts/modal_*.py  Modal vLLM serve + Unsloth SFT
 tests/eval/loader.py   committed train/holdout split tests/eval/exec.py  execution-based code grader
+tests/eval/judge.py    LLM-as-judge (general)        scripts/fake_llm_server.py  offline stand-in LLM
 eval/receipts/         committed optimizer receipts
 ```

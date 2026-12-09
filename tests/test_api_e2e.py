@@ -1,0 +1,260 @@
+"""End-to-end API tests over the real app with offline (mocked-transport) LMs.
+
+Everything between the HTTP request and the provider call is real: routing,
+the DSPy programs and adapters, streaming, usage accounting, the response
+envelope. See the ``mock_lms`` / ``client`` fixtures in ``conftest.py``.
+"""
+
+from __future__ import annotations
+
+import json
+
+import dspy
+import pytest
+from fastapi.testclient import TestClient
+
+
+def _sse(text: str) -> list[tuple[str, dict]]:
+    events = []
+    for frame in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in frame.split("\n"))
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events
+
+
+def test_query_routes_and_reports_real_usage(client: TestClient) -> None:
+    resp = client.post("/api/v1/query", json={"question": "What is the capital of Canada?"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    data = body["data"]
+    assert body["query_id"].startswith("qry_")
+    assert data["domain"] == "general"
+    assert data["response"] == "Ottawa is the capital of Canada."
+    assert data["confidence"] == pytest.approx(0.9)
+    assert data["metadata"]["routing_confidence"] == pytest.approx(0.87)
+    assert data["tokens_used"] > 0  # previously always 0
+    assert data["metadata"]["usage"]["total_tokens"] == data["tokens_used"]
+
+
+def test_query_math_fast_path_needs_no_lm(client: TestClient) -> None:
+    resp = client.post("/api/v1/query", json={"question": "What is 1/2 + 1/3?", "domain": "math"})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["response"].startswith("5/6")
+    assert data["tokens_used"] == 0
+
+
+def test_query_code_unwraps_model_fences(client: TestClient) -> None:
+    resp = client.post(
+        "/api/v1/query", json={"question": "Write factorial in Python", "domain": "code"}
+    )
+    data = resp.json()["data"]
+    assert data["metadata"]["code"].startswith("def factorial(n):")
+    assert data["response"].count("```") == 2  # one fence, not a fence inside a fence
+    assert data["metadata"]["language"] == "python"
+
+
+def test_request_sampling_params_reach_the_lm(
+    client: TestClient, mock_lms: dict[str, dspy.LM], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.experts import base_expert
+
+    seen: list[dict] = []
+    original = base_expert.with_overrides
+
+    def spy(lm: dspy.LM, **overrides: object) -> dspy.LM:
+        derived = original(lm, **overrides)
+        seen.append(dict(derived.kwargs))
+        return derived
+
+    monkeypatch.setattr(base_expert, "with_overrides", spy)
+    body = {"question": "Capital?", "domain": "general", "max_tokens": 64, "temperature": 0.25}
+    assert client.post("/api/v1/query", json=body).status_code == 200
+    assert seen[-1]["max_tokens"] == 64
+    assert seen[-1]["temperature"] == 0.25
+
+    # Omitted params keep the role default rather than a silent request default.
+    assert client.post(
+        "/api/v1/query", json={"question": "Capital?", "domain": "general"}
+    ).is_success
+    assert seen[-1].get("max_tokens") == mock_lms["general"].kwargs.get("max_tokens")
+    assert "top_p" not in seen[-1]
+
+
+def test_query_rejects_blank_and_oversized_questions(client: TestClient) -> None:
+    assert client.post("/api/v1/query", json={"question": "   "}).status_code == 422
+    assert client.post("/api/v1/query", json={"question": "x" * 4001}).status_code == 422
+    assert client.post("/api/v1/query/stream", json={"question": " "}).status_code == 422
+
+
+def test_query_stream_emits_meta_deltas_done(client: TestClient) -> None:
+    resp = client.post("/api/v1/query/stream", json={"question": "Capital of Canada?"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = _sse(resp.text)
+    kinds = [kind for kind, _ in events]
+    assert kinds[0] == "meta" and kinds[-1] == "done"
+    assert events[0][1]["domain"] == "general"
+
+    deltas = [data["text"] for kind, data in events if kind == "delta"]
+    assert len(deltas) > 1, "expected incremental chunks, not one buffered answer"
+    done = events[-1][1]["data"]
+    assert "".join(deltas) == done["response"] == "Ottawa is the capital of Canada."
+    assert done["tokens_used"] > 0
+
+
+def test_query_stream_code_is_one_clean_fenced_block(client: TestClient) -> None:
+    resp = client.post(
+        "/api/v1/query/stream", json={"question": "Write factorial in Python", "domain": "code"}
+    )
+    events = _sse(resp.text)
+    streamed = "".join(data["text"] for kind, data in events if kind == "delta")
+    done = events[-1][1]["data"]
+    assert streamed == done["response"]
+    assert streamed.startswith("Multiply up to n.\n\n```python\ndef factorial(n):")
+    assert streamed.endswith("return r\n```")
+
+
+def test_query_stream_fast_path_still_delivers_the_answer(client: TestClient) -> None:
+    resp = client.post("/api/v1/query/stream", json={"question": "2 + 2", "domain": "math"})
+    events = _sse(resp.text)
+    deltas = [data["text"] for kind, data in events if kind == "delta"]
+    assert "".join(deltas) == events[-1][1]["data"]["response"]
+    assert deltas[0].startswith("4")
+
+
+def test_query_stream_reports_failure_in_band(
+    client: TestClient, mock_lms: dict[str, dspy.LM]
+) -> None:
+    mock_lms["general"] = dspy.LM(
+        "openai/mock-broken", api_key="x", api_base="http://127.0.0.1:9", cache=False, num_retries=0
+    )
+    resp = client.post("/api/v1/query/stream", json={"question": "Capital?", "domain": "general"})
+    assert resp.status_code == 200  # headers were already sent
+    events = _sse(resp.text)
+    assert events[-1][0] == "error"
+    assert events[-1][1]["query_id"].startswith("qry_")
+
+
+def test_collaborate_returns_every_expert(client: TestClient) -> None:
+    resp = client.post("/api/v1/collaborate", json={"question": "What is 6 * 7?"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert {v["domain"] for v in body["data"].values()} == {"math", "code", "general"}
+    assert body["summary"].startswith("3/3")
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible surface
+# ---------------------------------------------------------------------------
+
+
+def test_openai_models_lists_the_experts(client: TestClient) -> None:
+    ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
+    assert ids == ["sme-auto", "sme-math", "sme-code", "sme-general"]
+
+
+def test_openai_chat_completion(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "sme-auto",
+            "messages": [{"role": "user", "content": "What is the capital of Canada?"}],
+            "temperature": 0,
+            "frequency_penalty": 0.1,  # unknown-to-us OpenAI params must not 422
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["object"] == "chat.completion"
+    assert body["id"].startswith("chatcmpl-")
+    assert body["model"] == "sme-auto"
+    choice = body["choices"][0]
+    assert choice["message"] == {
+        "role": "assistant",
+        "content": "Ottawa is the capital of Canada.",
+    }
+    assert choice["finish_reason"] == "stop"
+    usage = body["usage"]
+    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"] > 0
+
+
+def test_openai_chat_completion_stream(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "sme-general",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Capital?"}]}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+    )
+    assert resp.status_code == 200
+    frames = [f.removeprefix("data: ") for f in resp.text.strip().split("\n\n")]
+    assert frames[-1] == "[DONE]"
+    chunks = [json.loads(f) for f in frames[:-1]]
+    assert all(c["object"] == "chat.completion.chunk" for c in chunks)
+    assert len({c["id"] for c in chunks}) == 1
+    assert chunks[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+    content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+    assert content == "Ottawa is the capital of Canada."
+    finishes = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]]
+    assert finishes[-1] == "stop" and set(finishes[:-1]) == {None}
+    assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["total_tokens"] > 0
+
+
+def test_openai_errors_use_the_openai_shape(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "model_not_found"
+
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "sme-auto", "messages": [{"role": "system", "content": "be brief"}]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_openai_upstream_failure_is_a_502(client: TestClient, mock_lms: dict[str, dspy.LM]) -> None:
+    mock_lms["general"] = dspy.LM(
+        "openai/mock-broken", api_key="x", api_base="http://127.0.0.1:9", cache=False, num_retries=0
+    )
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "sme-general", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "upstream_error"
+
+
+def test_build_question_folds_history_and_drops_oldest_first() -> None:
+    from app.api.endpoints.openai_compat import ChatMessage, build_question
+    from app.schemas.request import MAX_QUESTION_LEN
+
+    def msg(role: str, content: str) -> ChatMessage:
+        return ChatMessage(role=role, content=content)  # type: ignore[arg-type]
+
+    assert build_question([msg("user", "2 + 2")]) == "2 + 2"  # untouched: keeps the fast-path
+    assert build_question([msg("assistant", "hello")]) is None
+
+    folded = build_question(
+        [
+            msg("system", "Answer tersely."),
+            msg("user", "Capital of France?"),
+            msg("assistant", "Paris."),
+            msg("user", "And of Canada?"),
+        ]
+    )
+    assert folded is not None
+    assert folded.index("Answer tersely.") < folded.index("user: Capital of France?")
+    assert folded.index("assistant: Paris.") < folded.index("Question:\nAnd of Canada?")
+
+    long = build_question(
+        [msg("user", "OLDEST " + "a" * 3000), msg("assistant", "b" * 3000), msg("user", "final?")]
+    )
+    assert long is not None and len(long) <= MAX_QUESTION_LEN
+    assert "OLDEST" not in long and long.endswith("final?")

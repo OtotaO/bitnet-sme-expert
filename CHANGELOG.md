@@ -6,7 +6,58 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-09
+
+### Fixed
+- **`POST /api/v1/query` and `/api/v1/collaborate` returned 500 on every real
+  HTTP request.** SlowAPI requires the Starlette request to be the argument
+  literally named `request`; the handlers bound the JSON body to that name.
+  Unit tests called the handlers directly and never saw it. Found by the new
+  end-to-end tests, which now cover it.
+- **Request `max_tokens` / `temperature` / `top_p` were accepted and ignored.**
+  They are now applied to the call. They default to "unset" (the expert's
+  configured defaults) rather than the old silent `150 / 0.7 / 0.9`.
+- **`tokens_used` was always 0.** Responses now report real usage, with a
+  prompt/completion split under `metadata.usage`.
+- **Code answers could be double-fenced, and non-Python answers were labelled
+  `python`.** A fence the model wraps around the `code` field is unwrapped, and
+  the response carries the resolved language.
+- **General-domain grader false positives.** Needles are matched as words
+  (`Ag` no longer matches "image", `6` no longer matches "1600").
+- `mypy app` was aborting on a module-mapping error and reporting nothing
+  (masked by `continue-on-error`). It runs again; its findings remain advisory.
+
 ### Added
+- **Token streaming**: `POST /api/v1/query/stream` (Server-Sent Events), built on
+  `dspy.streamify`. Deltas are real model tokens for the answer field(s).
+- **OpenAI-compatible API**: `GET /v1/models`, `POST /v1/chat/completions`
+  (streaming and non-streaming, usage included). Models: `sme-auto`,
+  `sme-math`, `sme-code`, `sme-general`. Verified against the official `openai`
+  SDK. Tool calls, `n>1`, logprobs and multimodal input are not implemented.
+- **Provider fallback chains**: `DSPY_LM_<ROLE>_FALLBACKS=a,b` wires the
+  previously reserved `LMSpec.fallbacks` into LiteLLM's native fallbacks.
+- **MCP over streamable HTTP**: `dspy-sme-mcp --transport streamable-http`
+  (loopback by default; no built-in auth).
+- **Execution-graded code eval is the CI gate.** `tests/eval/datasets/
+  code_exec.{train,holdout}.jsonl` (20 / 50 tasks), each with a reference
+  solution that the unit tests verify against its own assertions.
+  `run_eval.py --code-metric exec`, `make optimize-code-exec`.
+- **LLM-as-judge for `general`** (`--general-metric judge`, `DSPY_LM_JUDGE`),
+  opt-in. Fails closed on an unparseable verdict.
+- **Wilson-lower-bound gating** (`--gate lower`), opt-in.
+- Eval results list the failing holdout items and the grader used; the PR
+  comment shows both.
+- **Offline end-to-end testing**: `mock_lms` / `client` fixtures (LiteLLM
+  `mock_response`, so streaming and usage are exercised for real), and
+  `make demo-offline` with `scripts/fake_llm_server.py` for a live server with
+  no keys.
+
+### Not yet measured
+The new graders were built without access to a provider key. No score is
+claimed for the `exec` code grader, the word-anchored general grader, the judge,
+or lower-bound gating until a receipt is committed.
+
+### Added (earlier, unreleased)
 - **Substrate-agnostic deployment playbook** (`docs/deployment-modal-hf.md`).
   Documents four first-class substrates side by side — HF Inference Providers,
   Modal-hosted vLLM, BitNet local, and frontier APIs — with copy-paste env

@@ -2,7 +2,7 @@
 
 > A living document. It states what this project is for, why it should exist,
 > how we'll know it's working, and what is explicitly out of scope. Last
-> reviewed 2026-06-04.
+> reviewed 2026-12-09.
 
 ## North star
 
@@ -62,10 +62,13 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
    total); eval is pinned to `temperature=0`; a 95% Wilson interval is reported
    per domain. An **execution-based code metric** (`tests/eval/exec.py`: runs the
    generated code against committed assertions in a timeout-bounded, scrubbed
-   subprocess) plus a seed `code_exec.jsonl` set is the path off the saturating
-   substring metric. **Remaining:** expand that set and flip the code gate onto
-   it (needs an opt-in CI job); gate on the Wilson *lower* bound rather than the
-   point estimate (needs larger N); add an LLM-judge for `general`; fixed seed.
+   subprocess) now backs the CI code gate, over a committed 20-train / 50-holdout
+   `code_exec` split whose reference solutions are verified against their own
+   tests. An LLM judge for `general` and Wilson-lower-bound gating (`--gate
+   lower`) exist as opt-ins, and every eval result lists its failing items.
+   **Remaining:** commit receipts for the new graders (none has a recorded run
+   yet); a harder `general` set — trivia saturates under any grader; make the
+   lower-bound gate the default once scores clear thresholds with margin.
 2. **A real optimizer win, recorded.** *(Done — first instance.)*
    `eval/receipts/math-miprov2.json` records MIPROv2-light lifting math from 0.62
    to 0.80 (**+0.18**) on the 50-item holdout at temp 0. **Remaining:** confirm
@@ -105,7 +108,16 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
 - **No feature should outrun its eval.** New capability lands with a gold split
   and a metric, or it doesn't land.
 
-## Honest current state (2026-06-04)
+## Honest current state (2026-12-09)
+
+v3.1 turned the service from "an API you call" into something that drops into
+existing tooling: token streaming, an OpenAI-compatible `/v1` surface, MCP over
+streamable HTTP, wired provider fallbacks, and honest per-request parameters and
+token accounting. It also fixed a defect that unit tests had hidden: `POST
+/api/v1/query` and `/collaborate` returned 500 over real HTTP (a rate-limiter
+argument-name clash) — found by the first end-to-end tests, which now guard it.
+
+### Earlier state (2026-06-04)
 
 Built and working: real per-domain `dspy.Module`s; per-role LM routing with env
 overrides; a pre-merge eval gate scored on a committed holdout; committed
@@ -122,9 +134,10 @@ the research flagged — and an execution-based code-eval harness lays the
 foundation for behavioral metrics.
 
 Known limitations, tracked as the goals above and in the audit follow-ups issue:
-code/general eval metrics are lenient substring proxies (saturate at 1.00) — the
-Wilson 95% interval is now reported per domain, but the gate is still on the
-point estimate (lower-bound gating needs larger N); `LMSpec.fallbacks` is
-reserved rather than wired. Feedback is now persisted, auth is per-route, and
+the committed code/general scores (1.00) were measured with lenient substring
+graders; the stricter graders that replace them (execution for code, word-anchored
+needles and an opt-in judge for general) have no committed receipt yet, and the
+general questions themselves are too easy to discriminate. The gate defaults to
+the point estimate (`--gate lower` is opt-in). Feedback is now persisted, auth is per-route, and
 optimizer runs log to MLflow when configured — those earlier gaps are closed.
 The remaining items are roadmap, not secrets; the docs say so where each appears.
