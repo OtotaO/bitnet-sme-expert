@@ -27,10 +27,13 @@ logger = logging.getLogger(__name__)
 class LMSpec:
     """A single per-role LM specification.
 
-    ``fallbacks`` is an ordered chain of LiteLLM model strings tried when the
-    primary model errors (provider outage, rate limit, bad key). It is handed to
-    LiteLLM's native ``fallbacks`` completion argument, so a fallback serves the
-    same request with the same sampling parameters.
+    ``fallbacks`` is an ordered chain tried when the primary model errors
+    (provider outage, rate limit, bad key), via LiteLLM's native ``fallbacks``.
+    Each entry is ``"<model>"`` or ``"<model>@<api_base>"``. A fallback never
+    inherits the primary's ``api_base`` or API key — it is usually a different
+    provider, and sending it the primary's endpoint or credentials would be
+    both wrong and a leak — so its key comes from that provider's usual
+    environment variable. Sampling parameters are shared.
     """
 
     model: str
@@ -51,9 +54,37 @@ class LMSpec:
             key = os.environ.get(self.api_key_env)
             if key:
                 kwargs["api_key"] = key
-        if self.fallbacks:
-            kwargs["fallbacks"] = list(self.fallbacks)
-        return dspy.LM(self.model, **kwargs)
+        if not self.fallbacks:
+            return dspy.LM(self.model, **kwargs)
+        return FallbackLM(self.model, fallback_chain=self.fallbacks, **kwargs)
+
+
+def _fallback_entry(entry: str) -> dict[str, object]:
+    model, _, api_base = entry.partition("@")
+    return {"model": model.strip(), "api_base": api_base.strip() or None, "api_key": None}
+
+
+class FallbackLM(dspy.LM):
+    """A ``dspy.LM`` that attaches a fallback chain to every call.
+
+    The chain is rebuilt per call rather than stored in ``self.kwargs``: LiteLLM
+    mutates the fallback dicts it is given (it pops ``model``), so a list shared
+    across calls works exactly once.
+    """
+
+    def __init__(self, model: str, *, fallback_chain: tuple[str, ...], **kwargs: object) -> None:
+        super().__init__(model, **kwargs)
+        self.fallback_chain = tuple(fallback_chain)
+
+    def _with_chain(self, kwargs: dict[str, object]) -> dict[str, object]:
+        kwargs.setdefault("fallbacks", [_fallback_entry(e) for e in self.fallback_chain])
+        return kwargs
+
+    def forward(self, prompt=None, messages=None, **kwargs):  # type: ignore[no-untyped-def]
+        return super().forward(prompt=prompt, messages=messages, **self._with_chain(kwargs))
+
+    async def aforward(self, prompt=None, messages=None, **kwargs):  # type: ignore[no-untyped-def]
+        return await super().aforward(prompt=prompt, messages=messages, **self._with_chain(kwargs))
 
 
 _DEFAULT_SPECS: dict[str, LMSpec] = {
@@ -76,7 +107,8 @@ def _resolve_spec(role: str) -> LMSpec:
     own too (against the default model), so e.g. eval/optimize can pin
     ``DSPY_LM_<ROLE>_TEMPERATURE=0`` for reproducible runs without restating the
     model. ``DSPY_LM_<ROLE>_FALLBACKS`` is a comma-separated chain of LiteLLM
-    model strings tried in order when the primary model errors.
+    fallbacks (``model`` or ``model@api_base``) tried in order when the primary
+    model errors.
     """
     key = role.upper()
     base = _DEFAULT_SPECS[role]
@@ -123,7 +155,13 @@ def with_overrides(
 
     ``None`` means "keep the role default". With no overrides the cached LM is
     returned as-is, so the common path allocates nothing.
+
+    Reasoning models are returned unchanged: DSPy configures them with
+    ``max_completion_tokens`` and a fixed temperature, and the provider rejects
+    a request that also carries ``max_tokens`` or another temperature.
     """
+    if "max_completion_tokens" in lm.kwargs:
+        return lm
     overrides = {
         k: v
         for k, v in (("max_tokens", max_tokens), ("temperature", temperature), ("top_p", top_p))

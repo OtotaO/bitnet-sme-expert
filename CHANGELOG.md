@@ -32,10 +32,17 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dspy.streamify`. Deltas are real model tokens for the answer field(s).
 - **OpenAI-compatible API**: `GET /v1/models`, `POST /v1/chat/completions`
   (streaming and non-streaming, usage included). Models: `sme-auto`,
-  `sme-math`, `sme-code`, `sme-general`. Verified against the official `openai`
-  SDK. Tool calls, `n>1`, logprobs and multimodal input are not implemented.
-- **Provider fallback chains**: `DSPY_LM_<ROLE>_FALLBACKS=a,b` wires the
-  previously reserved `LMSpec.fallbacks` into LiteLLM's native fallbacks.
+  `sme-math`, `sme-code`, `sme-general`. Tested with the official `openai` SDK
+  (`tests/test_api_e2e.py`). Tool calls, `n>1`, logprobs and multimodal input are not implemented.
+- **Provider fallback chains**: `DSPY_LM_<ROLE>_FALLBACKS=a,b@api_base` wires
+  the previously reserved `LMSpec.fallbacks` into LiteLLM's native fallbacks. A
+  fallback never inherits the primary's endpoint or key, and is not visible in
+  the response's `model` field.
+- `run_eval.py` and `optimize.py` now run each domain under its own role LM, as
+  serving does. Previously every domain ran on the general-role model, so
+  `--lm` only took effect for `general` and a receipt could name a model that
+  did not run. (CI passes one `--lm` for all domains, so the model it measures
+  is unchanged; each role's own token limit now applies.)
 - **MCP over streamable HTTP**: `dspy-sme-mcp --transport streamable-http`
   (loopback by default; no built-in auth).
 - **Execution-graded code eval is the CI gate.** `tests/eval/datasets/
@@ -161,6 +168,7 @@ or lower-bound gating until a receipt is committed.
 - Initial v2.0 baseline documented for multi-expert architecture and
   deployment workflows.
 
-[Unreleased]: https://github.com/ototao/bitnet-sme-expert/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/ototao/bitnet-sme-expert/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/ototao/bitnet-sme-expert/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/ototao/bitnet-sme-expert/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/ototao/bitnet-sme-expert/releases/tag/v2.0.0

@@ -19,24 +19,62 @@ def test_fallbacks_default_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "fallbacks" not in llm._resolve_spec("math").build().kwargs
 
 
-def test_fallbacks_env_is_parsed_and_passed_to_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DSPY_LM_MATH_FALLBACKS", " openai/gpt-4o , anthropic/claude-x ,")
+def test_fallbacks_env_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DSPY_LM_MATH_FALLBACKS", " openai/gpt-4o , local/m@http://h:1/v1 ,")
     spec = llm._resolve_spec("math")
-    assert spec.fallbacks == ("openai/gpt-4o", "anthropic/claude-x")
-    assert spec.build().kwargs["fallbacks"] == ["openai/gpt-4o", "anthropic/claude-x"]
+    assert spec.fallbacks == ("openai/gpt-4o", "local/m@http://h:1/v1")
+    lm = spec.build()
+    assert isinstance(lm, llm.FallbackLM)
+    # Never stored in kwargs: LiteLLM mutates the dicts, so they are rebuilt per call.
+    assert "fallbacks" not in lm.kwargs
+    assert lm._with_chain({})["fallbacks"] == [
+        {"model": "openai/gpt-4o", "api_base": None, "api_key": None},
+        {"model": "local/m", "api_base": "http://h:1/v1", "api_key": None},
+    ]
+    # Per-request copies keep the chain.
+    assert llm.with_overrides(lm, temperature=0.0).fallback_chain == spec.fallbacks
 
 
-def test_fallback_chain_serves_when_the_primary_fails() -> None:
-    """Real LiteLLM fallback path: the primary errors, the fallback answers."""
-    lm = dspy.LM(
-        "openai/primary-down",
-        api_key="x",
+def test_fallback_does_not_inherit_the_primary_endpoint_or_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fallback is another provider: it must not get the primary's base/key."""
+    import litellm
+
+    seen: list[dict] = []
+    real = litellm.acompletion
+
+    async def spy(**kwargs):
+        seen.append({k: kwargs.get(k) for k in ("model", "api_base", "api_key")})
+        if kwargs["model"] == "openai/backup":
+            kwargs["mock_response"] = "from the backup"
+        return await real(**kwargs)
+
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    monkeypatch.setenv("PRIMARY_KEY", "primary-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "provider-env-key")
+    lm = llm.LMSpec(
+        model="openai/primary-down",
         api_base="http://127.0.0.1:9",  # nothing listens here
-        cache=False,
-        num_retries=0,
-        fallbacks=[{"model": "openai/backup", "api_key": "x", "mock_response": "from the backup"}],
-    )
+        api_key_env="PRIMARY_KEY",
+        fallbacks=("openai/backup",),
+    ).build()
+    lm.cache = False
+    lm.num_retries = 0
+
+    # Twice: LiteLLM consumes the fallback dicts it is handed, so a chain that
+    # is not rebuilt per call works exactly once.
     assert lm("ping") == ["from the backup"]
+    assert lm("ping again") == ["from the backup"]
+    backups = [s for s in seen if s["model"] == "openai/backup"]
+    assert len(backups) == 2, seen
+    assert all(b["api_base"] is None and b["api_key"] != "primary-secret" for b in backups)
+
+
+def test_reasoning_models_are_not_given_conflicting_overrides() -> None:
+    lm = dspy.LM("openai/o3-mini", api_key="x", temperature=1.0, max_tokens=16000)
+    assert "max_completion_tokens" in lm.kwargs  # how dspy marks a reasoning model
+    assert llm.with_overrides(lm, max_tokens=64, temperature=0.2, top_p=0.5) is lm
 
 
 def test_with_overrides_returns_same_lm_when_nothing_is_set() -> None:

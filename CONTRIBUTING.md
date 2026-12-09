@@ -34,7 +34,9 @@ what an expert produces, you must check it against the gold sets:
 ```bash
 RUN_EVAL=1 OPENAI_API_KEY=... uv run pytest tests/eval -v -s
 # or, the CI-equivalent runner that scores on the holdout split:
-uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini
+# CI adds --code-metric exec, which RUNS model-written code locally (resource-limited
+# subprocess) against the code_exec holdout; without it code uses the substring grader.
+uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini --code-metric exec
 ```
 
 The eval is scored on the **holdout** split (`tests/eval/datasets/*.holdout.jsonl`);

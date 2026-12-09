@@ -56,7 +56,9 @@ receipts**, not any single model.
 make install            # uv sync --all-extras + pre-commit
 make check              # lint (ruff + mypy) + unit tests (no LM)
 make test-eval          # RUN_EVAL=1 — needs an OPENAI_API_KEY
-uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini   # the CI gate, scored on holdout
+# the CI gate, scored on holdout. --code-metric exec RUNS model-written code locally
+# (resource-limited subprocess); drop it for the cheaper substring grader on the `code` set.
+uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini --code-metric exec
 make optimize-math      # MIPROv2 light → writes eval/receipts/math-miprov2.json
 uv run dspy-sme-mcp     # MCP server over stdio ([mcp] extra); --transport streamable-http for HTTP
 make demo-offline       # full stack against a stand-in LLM, no keys

@@ -8,6 +8,8 @@ shape the API contract still uses.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
 import uuid
@@ -25,6 +27,11 @@ from ..schemas.base import ExpertDomain
 from ..schemas.response import ExpertOutput
 
 logger = logging.getLogger(__name__)
+
+# Tokens added to a caller's ``max_tokens`` for the non-answer parts of a
+# structured completion (see ``DSPyExpert._request_lm``), and the overall ceiling.
+STRUCTURE_TOKEN_RESERVE = 512
+MAX_COMPLETION_TOKENS = 8192
 
 COMPILED_DIR = Path(__file__).resolve().parent.parent.parent / "compiled"
 
@@ -84,10 +91,20 @@ class DSPyExpert(AbstractExpert):
         self.program = dspy.asyncify(program)
 
     def _request_lm(self, kwargs: dict[str, Any]) -> dspy.LM:
-        """The role LM with this request's sampling overrides (``None`` = default)."""
+        """The role LM with this request's sampling overrides (``None`` = default).
+
+        ``max_tokens`` is the caller's budget for the *answer*, but the provider
+        cap covers the whole structured completion — reasoning, field markers
+        and trailing fields too. Passing it through verbatim truncates the
+        completion before the answer is reached, so a fixed reserve is added.
+        The cap a caller sees is therefore approximate, not exact.
+        """
+        max_tokens = kwargs.get("max_tokens")
+        if max_tokens is not None:
+            max_tokens = min(MAX_COMPLETION_TOKENS, int(max_tokens) + STRUCTURE_TOKEN_RESERVE)
         return with_overrides(
             get_lm(self.LM_ROLE),
-            max_tokens=kwargs.get("max_tokens"),
+            max_tokens=max_tokens,
             temperature=kwargs.get("temperature"),
             top_p=kwargs.get("top_p"),
         )
@@ -103,6 +120,9 @@ class DSPyExpert(AbstractExpert):
         meta.update(
             {
                 "expert": self.config.name,
+                "expert_id": self.id,
+                "expert_name": self.config.name,
+                "expert_domain": self.DOMAIN.value,
                 "domain": self.DOMAIN.value,
                 "model": getattr(lm, "model", "unknown"),
                 "processing_time": elapsed,
@@ -132,7 +152,7 @@ class DSPyExpert(AbstractExpert):
         assert self.program is not None
         return await self.program(**self._program_inputs(input_text, context))
 
-    async def stream(
+    async def stream(  # noqa: PLR0915 - one delta state machine, kept in one place
         self, input_text: str, context: dict[str, Any] | None = None, **kwargs: Any
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream the answer as it is generated.
@@ -140,10 +160,21 @@ class DSPyExpert(AbstractExpert):
         Yields ``{"type": "delta", "text": ...}`` events as the model produces
         the fields in :attr:`STREAM_FIELDS`, then exactly one
         ``{"type": "final", "result": ...}`` carrying the same envelope
-        :meth:`generate` returns. The concatenated deltas always equal
-        ``result["response"]`` when the model streamed cleanly; when nothing was
-        streamed (the math fast-path, a cache hit) the full response is emitted
-        as a single delta, so a consumer can rely on the deltas alone.
+        :meth:`generate` returns.
+
+        What a consumer may rely on:
+
+        * ``final`` is authoritative. In the normal case the concatenated deltas
+          equal ``result["response"]``; when nothing was streamed (the math
+          fast-path, a cache hit) the whole response arrives as one delta.
+        * The deltas are best-effort when the model misbehaves — fields emitted
+          out of order, prose around a code fence. Live emission then stops
+          early and the deltas can be a prefix of, or differ from, the final
+          response.
+        * A response that cannot be parsed (including one truncated by a small
+          ``max_tokens``) raises instead of being silently retried: the
+          non-streaming path's JSON-adapter retry would otherwise be streamed
+          on top of the first attempt.
         """
         if not self.initialized:
             await self.initialize()
@@ -167,23 +198,63 @@ class DSPyExpert(AbstractExpert):
 
         start = time.perf_counter()
         lm = self._request_lm(kwargs)
+
+        # The program runs in its own task and hands chunks over a queue. Both
+        # ``dspy.context`` (a ContextVar token) and dspy's internal task group
+        # must be exited by the task that entered them; this generator, though,
+        # can be closed from anywhere — on a client disconnect it is finalized
+        # by the garbage collector in a different task. Keeping them inside the
+        # pump means closing the generator only ever has to cancel one task,
+        # which also stops the upstream LM call.
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        async def pump() -> None:
+            try:
+                with dspy.context(
+                    lm=lm,
+                    track_usage=True,
+                    adapter=dspy.ChatAdapter(use_json_adapter_fallback=False),
+                ):
+                    async with contextlib.aclosing(streamed(**inputs)) as chunks:
+                        async for chunk in chunks:
+                            queue.put_nowait(("chunk", chunk))
+                queue.put_nowait(("end", None))
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                queue.put_nowait(("error", _unwrap_exception_group(exc)))
+
+        task = asyncio.create_task(pump())
+        order = {name: i for i, name in enumerate(self.STREAM_FIELDS)}
         emitted = ""
         field: str | None = None
         emitter: _FieldEmitter | None = None
         prefix = suffix = ""
+        live = True  # False once a field arrives out of order; see docstring
         prediction: dspy.Prediction | None = None
 
-        with dspy.context(lm=lm, track_usage=True):
-            async for chunk in streamed(**inputs):
+        try:
+            while True:
+                kind, chunk = await queue.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise chunk
                 if isinstance(chunk, dspy.Prediction):
                     prediction = chunk
                     continue
-                if not isinstance(chunk, StreamResponse):
+                if not live or not isinstance(chunk, StreamResponse):
                     continue
                 out = ""
                 if emitter is None or chunk.signature_field_name != field:
                     if emitter is not None and emitter.started:
                         out += suffix  # close the previous field
+                    if field is not None and order[chunk.signature_field_name] < order[field]:
+                        live = False
+                        if out:
+                            emitted += out
+                            yield {"type": "delta", "text": out}
+                        continue
                     field = chunk.signature_field_name
                     prefix, suffix = self._stream_wrap(field, inputs)
                     emitter = _FieldEmitter(unfence=field in self.UNFENCE_FIELDS)
@@ -195,6 +266,11 @@ class DSPyExpert(AbstractExpert):
                 if out:
                     emitted += out
                     yield {"type": "delta", "text": out}
+        finally:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
         if prediction is None:
             raise RuntimeError("program finished without a prediction")
@@ -206,7 +282,7 @@ class DSPyExpert(AbstractExpert):
         if full.startswith(emitted):
             rest = full[len(emitted) :]
         else:
-            rest = suffix if emitter is not None and emitter.started else ""
+            rest = suffix if (live and emitter is not None and emitter.started) else ""
         if rest:
             yield {"type": "delta", "text": rest}
         yield {"type": "final", "result": result}
@@ -244,15 +320,21 @@ class _FieldEmitter:
                 if head.startswith("```"):
                     if "\n" not in head:
                         return ""  # still inside the fence's info string
-                    self._head = head.split("\n", 1)[1]
-                    self._check_fence = False
-                    return self.feed("")
+                    # Past the fence line the body is code: keep its indentation.
+                    head = head.split("\n", 1)[1]
             self.started = True
             text, self._head = head, ""
         text = self._held + text
         visible = text.rstrip(self._tail)
         self._held = text[len(visible) :]
         return visible
+
+
+def _unwrap_exception_group(exc: BaseException) -> BaseException:
+    """Peel single-child exception groups (anyio task groups) to the real error."""
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
 
 
 def _usage_totals(prediction: dspy.Prediction) -> dict[str, int]:

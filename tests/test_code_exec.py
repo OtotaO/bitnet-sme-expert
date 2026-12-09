@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.eval.exec import code_exec_metric, run_code_test
+from app.dspy_modules.code_module import strip_code_fences
+from tests.eval.exec import code_exec_metric, extract_code, isolation_level, run_code_test
 
 _FACTORIAL = "def factorial(n):\n    return 1 if n <= 1 else n * factorial(n - 1)"
 
@@ -79,3 +80,59 @@ def test_train_and_holdout_do_not_overlap() -> None:
     train = {r["request"] for r in _rows("train")}
     holdout = {r["request"] for r in _rows("holdout")}
     assert not train & holdout
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [
+        "import sys\nsys.exit(0)",
+        "raise SystemExit",
+        "import os\nos._exit(0)",
+        "if __name__ == '__main__':\n    import unittest\n    unittest.main()",
+    ],
+)
+def test_exiting_before_the_assertions_does_not_pass(escape: str) -> None:
+    """Exit code 0 is not proof the gold assertions ran."""
+    wrong = f"def factorial(n):\n    return -1\n\n{escape}"
+    assert not run_code_test(wrong, "assert factorial(5) == 120")
+    # ...and a solution cannot fake the completion marker by printing things.
+    assert not run_code_test("print('ok')\nraise SystemExit(0)", "assert False")
+
+
+def test_extract_code_takes_the_first_block_and_tolerates_prose() -> None:
+    assert extract_code("def f(): pass") == "def f(): pass"
+    assert extract_code("Here you go:\n```python\nx = 1\n```\nEnjoy!") == "x = 1"
+    assert extract_code("```py\na = 1\n```\nUsage:\n```py\nprint(a)\n```") == "a = 1"
+    assert extract_code("```python\nx = 1\n") == "x = 1\n"  # truncated: no closing fence
+    example = SimpleNamespace(test="assert factorial(4) == 24")
+    chatty = SimpleNamespace(code=f"Sure!\n```python\n{_FACTORIAL}\n```\nHope that helps.")
+    assert code_exec_metric(example, chatty) == 1.0
+
+
+def test_strip_code_fences() -> None:
+    assert strip_code_fences("x = 1") == "x = 1"
+    assert strip_code_fences("```python\nx = 1\n```") == "x = 1"
+    assert strip_code_fences("``` python\n    x = 1\n```\n") == "    x = 1"
+    assert strip_code_fences("```\nx = 1") == "x = 1"  # truncated
+    two = "```py\na\n```\ntext\n```py\nb\n```"
+    assert strip_code_fences(two) == two  # ambiguous: left for the caller
+
+
+def test_isolation_level_is_reported_and_enforced() -> None:
+    level = isolation_level()
+    assert level in {"namespaces", "process"}
+    probe = (
+        "import os, socket\n"
+        "def reachable():\n"
+        "    try:\n"
+        "        socket.create_connection(('1.1.1.1', 53), timeout=2).close()\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+    )
+    if level == "namespaces":
+        # Own network namespace: no route out. Own PID namespace: the parent
+        # (and its environment under /proc) is not visible.
+        assert run_code_test(probe, "assert not reachable()\nassert os.getppid() <= 1")
+    # Either way the parent's environment is not inherited.
+    assert run_code_test("import os", "assert 'HOME' not in os.environ")

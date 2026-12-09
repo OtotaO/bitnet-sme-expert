@@ -90,9 +90,12 @@ jobs:
           echo "::notice::No OPENAI_API_KEY available (e.g. a fork PR) — skipping eval. The gate passes without running."
 
       # Code is graded by *executing* the generated solutions against committed
-      # assertions (tests/eval/exec.py: resource-limited subprocess, scrubbed
-      # env). This runner is ephemeral and the step holds only the provider
-      # keys it needs, which the grader does not pass to the child process.
+      # assertions (tests/eval/exec.py). The child gets a timeout, rlimits and a
+      # minimal env, plus its own PID/net/user namespaces when the runner allows
+      # unprivileged `unshare`. When it does not, the child is an ordinary
+      # process of the same user and could read this step's environment via
+      # /proc — the mitigations then are that the runner is ephemeral, the
+      # prompts are committed, and this step holds only the provider keys.
       - name: Run eval
         id: eval
         if: env.HAS_OPENAI_KEY == 'true'

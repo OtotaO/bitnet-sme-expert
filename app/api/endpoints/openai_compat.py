@@ -44,6 +44,11 @@ from app.services.expert_service import ExpertService, get_expert_service
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["OpenAI-compatible"])
 
+MAX_MESSAGES = 256
+MAX_TRANSCRIPT_CHARS = 200_000  # total text accepted across all messages
+MIN_TOKENS, MAX_TOKENS = 16, 8192  # the bounds QueryRequest enforces
+TRUNCATED = " [truncated]"
+
 AUTO_MODEL = "sme-auto"
 MODELS: dict[str, ExpertDomain | None] = {
     AUTO_MODEL: None,
@@ -78,27 +83,40 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")  # tolerate the long tail of OpenAI params
 
     model: str
-    messages: list[ChatMessage] = Field(..., min_length=1)
+    messages: list[ChatMessage] = Field(..., min_length=1, max_length=MAX_MESSAGES)
     stream: bool = False
     stream_options: StreamOptions | None = None
-    max_tokens: int | None = Field(None, ge=16, le=8192)
-    max_completion_tokens: int | None = Field(None, ge=16, le=8192)
+    # Any positive cap is accepted, as OpenAI does (clients probe with 1, or ask
+    # for far more than we serve); it is clamped to the range the experts support.
+    max_tokens: int | None = Field(None, ge=1)
+    max_completion_tokens: int | None = Field(None, ge=1)
     temperature: float | None = Field(None, ge=0.0, le=2.0)
     top_p: float | None = Field(None, ge=0.0, le=1.0)
 
 
-def _error(status_code: int, message: str, code: str, kind: str = "invalid_request_error") -> Any:
+def openai_error(
+    status_code: int,
+    message: str,
+    code: str,
+    kind: str = "invalid_request_error",
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """An error response in the shape OpenAI clients parse."""
     return JSONResponse(
         status_code=status_code,
         content={"error": {"message": message, "type": kind, "param": None, "code": code}},
+        headers=headers,
     )
 
 
 def build_question(messages: list[ChatMessage]) -> str | None:
     """Fold a chat transcript into the single question an expert answers.
 
-    Returns ``None`` when there is no non-empty user message to answer. Older
-    turns are dropped first if the folded prompt would exceed the question cap.
+    Returns ``None`` when there is no non-empty user message to answer. The
+    final user message is always kept whole. If the rest does not fit the
+    question cap, the oldest turns are dropped first; a system prompt too long
+    to fit is truncated (and marked) rather than dropped, since it usually
+    carries the instructions that matter most. Runs in one pass over the input.
     """
     last_user = next(
         (i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), None
@@ -120,19 +138,37 @@ def build_question(messages: list[ChatMessage]) -> str | None:
     if not system and not turns:
         return question
 
-    def render(kept: list[str]) -> str:
-        parts = []
-        if system:
-            parts.append(f"Instructions:\n{system}")
-        if kept:
-            parts.append("Conversation so far:\n" + "\n".join(kept))
-        parts.append(f"Question:\n{question}")
-        return "\n\n".join(parts)
+    sys_head, turns_head, question_head, sep = (
+        "Instructions:\n",
+        "Conversation so far:\n",
+        "Question:\n",
+        "\n\n",
+    )
+    budget = MAX_QUESTION_LEN - len(question_head) - len(question)
+    parts: list[str] = []
 
-    while turns and len(render(turns)) > MAX_QUESTION_LEN:
-        turns.pop(0)
-    folded = render(turns)
-    return folded if len(folded) <= MAX_QUESTION_LEN else question
+    if system:
+        room = budget - len(sys_head) - len(sep)
+        if len(system) > room:
+            keep = room - len(TRUNCATED)
+            system = system[:keep] + TRUNCATED if keep > 0 else ""
+        if system:
+            parts.append(sys_head + system)
+            budget -= len(sys_head) + len(system) + len(sep)
+
+    kept: list[str] = []
+    room = budget - len(turns_head) - len(sep)
+    for turn in reversed(turns):  # newest first; stop at the first that won't fit
+        cost = len(turn) + (1 if kept else 0)
+        if cost > room:
+            break
+        kept.append(turn)
+        room -= cost
+    if kept:
+        parts.append(turns_head + "\n".join(reversed(kept)))
+
+    parts.append(question_head + question)
+    return sep.join(parts) if len(parts) > 1 else question
 
 
 def _usage(result: dict[str, Any]) -> dict[str, int]:
@@ -155,6 +191,33 @@ async def list_models() -> dict[str, Any]:
     }
 
 
+def _reject(body: ChatCompletionRequest, question: str | None) -> JSONResponse | None:
+    """Return the OpenAI-shaped error for an unservable request, else None."""
+    if body.model not in MODELS:
+        return openai_error(
+            404,
+            f"The model {body.model!r} does not exist. Available: {', '.join(MODELS)}.",
+            "model_not_found",
+        )
+    if sum(len(m.text()) for m in body.messages) > MAX_TRANSCRIPT_CHARS:
+        return openai_error(
+            400,
+            f"messages exceed the {MAX_TRANSCRIPT_CHARS}-character limit.",
+            "context_length_exceeded",
+        )
+    if question is None:
+        return openai_error(
+            400, "messages must contain a non-empty user message.", "invalid_messages"
+        )
+    if len(question) > MAX_QUESTION_LEN:
+        return openai_error(
+            400,
+            f"The final user message exceeds the {MAX_QUESTION_LEN}-character limit.",
+            "context_length_exceeded",
+        )
+    return None
+
+
 @router.post("/chat/completions", summary="OpenAI-compatible chat completion", response_model=None)
 @limiter.limit(settings.RATE_LIMIT)
 async def chat_completions(
@@ -162,33 +225,33 @@ async def chat_completions(
     body: ChatCompletionRequest,
     expert_service: ExpertService = Depends(get_expert_service),
 ) -> Any:
-    if body.model not in MODELS:
-        return _error(
-            404,
-            f"The model {body.model!r} does not exist. Available: {', '.join(MODELS)}.",
-            "model_not_found",
-        )
     question = build_question(body.messages)
-    if question is None:
-        return _error(400, "messages must contain a non-empty user message.", "invalid_messages")
-    if len(question) > MAX_QUESTION_LEN:
-        return _error(
-            400,
-            f"The final user message exceeds the {MAX_QUESTION_LEN}-character limit.",
-            "context_length_exceeded",
-        )
+    rejection = _reject(body, question)
+    if rejection is not None:
+        return rejection
+    assert question is not None
 
+    cap = body.max_completion_tokens or body.max_tokens
     query = QueryRequest(
         question=question,
         domain=MODELS[body.model],
-        max_tokens=body.max_completion_tokens or body.max_tokens,
+        max_tokens=None if cap is None else min(max(cap, MIN_TOKENS), MAX_TOKENS),
         temperature=body.temperature,
         top_p=body.top_p,
     )
     try:
         expert, domain, _confidence = await expert_service.select_expert(question, query.domain)
     except LookupError as exc:
-        return _error(503, str(exc), "no_experts_available", kind="server_error")
+        return openai_error(503, str(exc), "no_experts_available", kind="server_error")
+    except Exception as exc:
+        # `sme-auto` routes with an LM call, which can fail like any other.
+        logger.exception("chat.completions.routing_failed")
+        return openai_error(
+            502,
+            f"Upstream model error ({type(exc).__name__}).",
+            "upstream_error",
+            kind="server_error",
+        )
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -199,7 +262,7 @@ async def chat_completions(
             result = await expert_service.query_expert(expert_id=expert.id, request=query)
         except Exception as exc:
             logger.exception("chat.completions.failed", extra={"completion_id": completion_id})
-            return _error(
+            return openai_error(
                 502,
                 f"Upstream model error ({type(exc).__name__}).",
                 "upstream_error",

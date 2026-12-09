@@ -77,7 +77,7 @@ async def list_experts(
                 domain=ExpertDomain(e["domain"]),
                 description=e["description"],
                 model=e["model"],
-                version="3.0.0",
+                version=settings.API_VERSION,
                 is_custom=e.get("is_custom", False),
                 metadata=e.get("metadata", {}),
             )

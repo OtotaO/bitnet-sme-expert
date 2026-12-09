@@ -18,11 +18,14 @@ Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from app.schemas.base import ExpertDomain
 from app.services.expert_service import ExpertService
 
 mcp = FastMCP("dspy-sme-expert")
+
+_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 
 _service: ExpertService | None = None
 
@@ -76,7 +79,9 @@ def main(argv: list[str] | None = None) -> None:
     Serves over stdio by default (what local MCP hosts launch). Pass
     ``--transport streamable-http`` to serve remote clients over HTTP at
     ``http://<host>:<port>/mcp``. The HTTP transport has no built-in auth —
-    bind it to localhost or put it behind an authenticating proxy.
+    bind it to localhost or put it behind an authenticating proxy. Requests
+    whose Host header is not loopback are rejected unless it is listed with
+    ``--allowed-host`` (a wildcard bind alone does not open that up).
     """
     import argparse
 
@@ -84,10 +89,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--transport", choices=["stdio", "streamable-http", "sse"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: loopback)")
     parser.add_argument("--port", type=int, default=8765, help="HTTP bind port")
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="Extra Host header value to accept (repeatable), e.g. sme.example.com:* — "
+        "needed when binding a non-loopback --host or serving behind a proxy.",
+    )
     args = parser.parse_args(argv)
 
     mcp.settings.host = args.host
     mcp.settings.port = args.port
+    # The SDK fixes its DNS-rebinding allow-list when the server object is built
+    # (at import, for loopback). Changing the bind host afterwards does not
+    # widen it, so every non-loopback request would be rejected. Keep the
+    # protection on and extend the allow-list explicitly instead.
+    hosts = [*_LOOPBACK_HOSTS, *args.allowed_host]
+    mcp.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"{scheme}://{h}" for h in hosts for scheme in ("http", "https")],
+    )
     mcp.run(transport=args.transport)
 
 

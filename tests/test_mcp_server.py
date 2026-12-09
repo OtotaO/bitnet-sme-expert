@@ -71,3 +71,15 @@ def test_cli_selects_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == ["stdio", "streamable-http"]
     assert server.mcp.settings.port == 9123
     assert server.mcp.settings.host == "127.0.0.1"  # loopback unless asked otherwise
+    security = server.mcp.settings.transport_security
+    assert security.enable_dns_rebinding_protection
+    assert security.allowed_hosts == ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+
+    # A wildcard bind does not silently open the Host allow-list; naming a host does.
+    server.main(["--transport", "streamable-http", "--host", "0.0.0.0"])
+    assert "0.0.0.0:*" not in server.mcp.settings.transport_security.allowed_hosts
+    server.main(["--transport", "streamable-http", "--allowed-host", "sme.example.com:*"])
+    security = server.mcp.settings.transport_security
+    assert security.enable_dns_rebinding_protection
+    assert "sme.example.com:*" in security.allowed_hosts
+    assert "https://sme.example.com:*" in security.allowed_origins

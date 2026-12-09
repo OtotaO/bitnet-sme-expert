@@ -76,3 +76,30 @@ def test_judge_metric_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     # Unparseable verdict: counted as wrong, not as right.
     monkeypatch.setattr(judge, "get_lm", lambda role: _judge_lm("perhaps"))
     assert judge.general_judge_metric(example, SimpleNamespace(answer="Ottawa.")) == 0.0
+
+
+def test_judge_outage_is_an_error_not_a_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A judge that cannot be reached must fail the run, not report 0.0."""
+    down = dspy.LM(
+        "openai/judge-down", api_key="x", api_base="http://127.0.0.1:9", cache=False, num_retries=0
+    )
+    monkeypatch.setattr(judge, "get_lm", lambda role: down)
+    example = dspy.Example(question="Capital of Canada?", must_contain=["Ottawa"])
+    with pytest.raises(Exception):  # noqa: B017 - any provider error must propagate
+        judge.general_judge_metric(example, SimpleNamespace(answer="Ottawa."))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "299,792,458 m/s",
+        "It is 299792458 metres per second.",
+        "about 3 x 10^8 m/s",
+        "≈ 2.998 × 10^8 m/s",  # noqa: RUF001 - what models actually write
+    ],
+)
+def test_speed_of_light_gold_accepts_real_answers(answer: str) -> None:
+    from tests.eval.loader import load_split
+
+    row = next(e for e in load_split("general", "train") if "speed of light" in e.question)
+    assert general_metric(row, SimpleNamespace(answer=answer)) == 1.0

@@ -4,8 +4,9 @@
 It is not a model: it reads which output fields the DSPy prompt asks for and
 fills them with canned values. That is enough to exercise everything *around*
 the model for real — HTTP, routing, the DSPy adapters, streaming, token usage,
-the fallback chain, the OpenAI-compatible surface and MCP — against a live
-server process rather than in-process mocks.
+the OpenAI-compatible surface and MCP — against a live server process rather
+than in-process mocks. (A model named ``...always-fails`` returns 503, for
+exercising a fallback chain by hand.)
 
     make demo-offline        # starts this on :8089 and the API on :8000
 

@@ -29,7 +29,7 @@ class ExpertConfig(BaseModel):
     name: str = Field(..., description="Name of the expert")
     description: str = Field(..., description="Description of the expert's capabilities")
     domain: ExpertDomain = Field(..., description="Domain of expertise")
-    version: str = Field("3.0.0", description="Expert version")
+    version: str = Field("3.1.0", description="Expert version")
     model_name: str = Field("dspy-managed", description="Display name for the underlying model")
     temperature: float = Field(0.7, ge=0.0, le=2.0)
     top_p: float = Field(0.9, ge=0.0, le=1.0)

@@ -105,8 +105,9 @@ uv run dspy-sme query "What is the derivative of x^3 + 2x?" --domain math
 
 No provider key yet? `make demo-offline` runs the whole service against a
 stand-in LLM (`scripts/fake_llm_server.py`). The answers are placeholders, but
-routing, streaming, token accounting, the fallback chain and the
-OpenAI-compatible API all run for real — useful for integration work and CI.
+routing, streaming, token accounting and the OpenAI-compatible API all run for
+real — useful for integration work. (To exercise a fallback chain by hand, the
+stand-in server fails any model named `...always-fails`.)
 
 ## Use it from any OpenAI client
 
@@ -136,7 +137,10 @@ last user message) rather than run as a native chat loop.
 
 The native API streams too: `POST /api/v1/query/stream` returns Server-Sent
 Events (`meta` → `delta`… → `done`), where the deltas are real model tokens for
-the answer field, not a buffered reply cut into pieces.
+the answer field, not a buffered reply cut into pieces. `done` carries the
+authoritative full response. Unlike the non-streaming path, a completion that
+cannot be parsed (for example one cut off by a very small `max_tokens`) ends
+the stream with an `error` event rather than being retried.
 
 ## Optimization loop
 
@@ -193,9 +197,14 @@ too lenient, a stricter one:
 The CI gate grades **code by execution**: 50 held-out tasks (algorithms, parsing,
 small classes, edge cases), each with a reference solution that the unit tests
 verify against its own assertions, so a bad gold test can't silently cap the
-score. `exec` runs model-written code in a resource-limited subprocess with a
-scrubbed environment, which is why it is an explicit flag locally rather than
-the default.
+score. `exec` runs model-written code on the machine doing the eval, which is
+why it is an explicit flag locally rather than the default. The child process
+gets a timeout, rlimits, its own process group and a minimal environment, and —
+where unprivileged namespaces are available — its own PID, network and user
+namespaces. Where they are not, it is an ordinary process of the same user:
+the minimal environment is hygiene, not a security boundary, and the code
+could reach the network or the parent's `/proc` environment. Treat it as
+suitable for a model's output on committed prompts, not for hostile code.
 
 `--gate lower` gates on the 95% Wilson **lower bound** instead of the point
 estimate. It is opt-in because at N=50 the interval is wide (0.62 has a lower
@@ -366,7 +375,11 @@ truth regardless of whether MLflow is configured.
 Interactive docs at `/docs` (Swagger) and `/redoc`.
 
 `max_tokens`, `temperature` and `top_p` on a request are applied to that call;
-omit them to use the expert's configured defaults. Responses report real token
+omit them to use the expert's configured defaults. `max_tokens` is approximate:
+the experts produce structured completions (reasoning plus the answer), so the
+provider cap is your value plus a fixed 512-token reserve, to keep a small cap
+from cutting the completion off before the answer. The overrides are ignored for
+reasoning models, whose token and temperature settings the provider fixes. Responses report real token
 usage (`tokens_used`, and `metadata.usage` split into prompt/completion). An
 answer served from the deterministic math fast-path or from DSPy's cache
 reports 0 tokens, because none were spent.
@@ -381,9 +394,13 @@ DSPY_LM_GENERAL=openai/gpt-4o-mini
 DSPY_LM_GENERAL_FALLBACKS=anthropic/claude-haiku-4-5-20251001,gemini/gemini-2.5-flash
 ```
 
-This uses LiteLLM's native `fallbacks`, so it applies to streaming too. A
-fallback changes which model answered — check `model` in the response if that
-matters to you, and remember eval receipts are per-model.
+This uses LiteLLM's native `fallbacks`, so it applies to streaming too. Each
+entry is `model` or `model@api_base`. A fallback never inherits the primary's
+`API_BASE` or API key; its key comes from that provider's usual environment
+variable. Two things to know: the `model` field in a response always names the
+configured primary, so a fallback is **not** visible in the response (check the
+logs or MLflow traces), and eval receipts are per-model — an answer served by a
+fallback is not covered by the primary's receipt.
 
 ## MCP server
 
@@ -399,7 +416,9 @@ uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 ```
 
 The HTTP transport has no authentication of its own and binds to loopback by
-default; put it behind an authenticating proxy before exposing it.
+default; put it behind an authenticating proxy before exposing it. Requests
+with a non-loopback `Host` header are rejected unless you pass
+`--allowed-host <host>:*` (binding `--host 0.0.0.0` alone does not open it up).
 
 Tools: `ask_expert(question, domain?)` (auto-routes when `domain` is omitted)
 and `list_experts()`. The same DSPy programs back both the HTTP API and the MCP

@@ -18,6 +18,7 @@ false positives/negatives; it does not add headroom the questions don't have.
 from __future__ import annotations
 
 import dspy
+from dspy.utils.exceptions import AdapterParseError
 
 from app.llm import get_lm
 
@@ -43,18 +44,24 @@ _judge = dspy.Predict(JudgeAnswer)
 
 
 def general_judge_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) -> float:
-    """1.0 if the judge LM rules the answer correct; 0.0 otherwise (or on error)."""
+    """1.0 if the judge LM rules the answer correct, else 0.0.
+
+    An unparseable verdict scores 0.0; a judge that cannot be reached raises.
+    """
     answer = str(getattr(prediction, "answer", "") or "").strip()
     if not answer:
         return 0.0
+    lm = get_lm("judge")
     try:
-        with dspy.context(lm=get_lm("judge")):
+        with dspy.context(lm=lm):
             verdict = _judge(
                 question=example.question,
                 accepted_answers=list(example.must_contain),
                 candidate_answer=answer,
             )
-    except Exception:
-        # An unparseable verdict is not evidence the answer was right.
+    except AdapterParseError:
+        # An unparseable verdict is not evidence the answer was right. Anything
+        # else (auth, rate limit, outage) propagates: a broken judge must fail
+        # the run as an error, not report a believable score of 0.
         return 0.0
     return float(verdict.correct is True)

@@ -70,7 +70,9 @@ def test_request_sampling_params_reach_the_lm(
     monkeypatch.setattr(base_expert, "with_overrides", spy)
     body = {"question": "Capital?", "domain": "general", "max_tokens": 64, "temperature": 0.25}
     assert client.post("/api/v1/query", json=body).status_code == 200
-    assert seen[-1]["max_tokens"] == 64
+    # The caller's cap is an answer budget; a fixed reserve covers the rest of
+    # the structured completion (reasoning, field markers).
+    assert seen[-1]["max_tokens"] == 64 + base_expert.STRUCTURE_TOKEN_RESERVE
     assert seen[-1]["temperature"] == 0.25
 
     # Omitted params keep the role default rather than a silent request default.
@@ -134,6 +136,8 @@ def test_query_stream_reports_failure_in_band(
     events = _sse(resp.text)
     assert events[-1][0] == "error"
     assert events[-1][1]["query_id"].startswith("qry_")
+    # The real error type, not the task-group wrapper it travelled in.
+    assert "ExceptionGroup" not in events[-1][1]["error"]
 
 
 def test_collaborate_returns_every_expert(client: TestClient) -> None:
@@ -258,3 +262,135 @@ def test_build_question_folds_history_and_drops_oldest_first() -> None:
     )
     assert long is not None and len(long) <= MAX_QUESTION_LEN
     assert "OLDEST" not in long and long.endswith("final?")
+
+
+def test_openai_accepts_any_positive_token_cap(client: TestClient) -> None:
+    # Clients probe with max_tokens=1 and ask for far more than we serve; both
+    # must be accepted (and clamped), not rejected.
+    for cap in (1, 5, 1_000_000):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "sme-general",
+                "messages": [{"role": "user", "content": "Capital?"}],
+                "max_tokens": cap,
+            },
+        )
+        assert resp.status_code == 200, (cap, resp.text)
+
+
+def test_openai_validation_errors_use_the_openai_shape(client: TestClient) -> None:
+    for body in (
+        {"model": "sme-auto", "messages": []},
+        {"model": "sme-auto"},
+        {"model": "sme-auto", "messages": [{"role": "user", "content": "x"}], "temperature": 9},
+        {"model": "sme-auto", "messages": [{"role": "user", "content": "x"}] * 300},
+    ):
+        resp = client.post("/v1/chat/completions", json=body)
+        assert resp.status_code == 400, resp.text
+        error = resp.json()["error"]
+        assert error["type"] == "invalid_request_error" and error["message"]
+    # The native API keeps its own validation shape and status.
+    assert client.post("/api/v1/query", json={}).status_code == 422
+
+
+def test_openai_router_failure_is_a_502_not_a_500(
+    client: TestClient, mock_lms: dict[str, dspy.LM]
+) -> None:
+    mock_lms["router"] = dspy.LM(
+        "openai/mock-broken", api_key="x", api_base="http://127.0.0.1:9", cache=False, num_retries=0
+    )
+    for stream in (False, True):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "sme-auto",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream,
+            },
+        )
+        assert resp.status_code == 502
+        assert resp.json()["error"]["code"] == "upstream_error"
+
+
+def test_openai_rate_limit_uses_the_openai_shape(client: TestClient) -> None:
+    from limits import parse
+    from slowapi.errors import RateLimitExceeded
+    from slowapi.wrappers import Limit
+
+    from app import main
+
+    limit = Limit(parse("2/minute"), lambda: "k", None, False, None, None, None, 1, False)
+    exc = RateLimitExceeded(limit)
+
+    class Req:
+        class url:
+            path = "/v1/chat/completions"
+
+    import asyncio
+
+    resp = asyncio.run(main._rate_limited(Req(), exc))  # type: ignore[arg-type]
+    assert resp.status_code == 429
+    assert resp.headers["retry-after"] == "60"
+    body = json.loads(resp.body)
+    assert body["error"]["type"] == "rate_limit_error"
+    assert body["error"]["code"] == "rate_limit_exceeded"
+
+
+def test_official_openai_sdk_round_trip(client: TestClient) -> None:
+    """The claim is "works with OpenAI clients", so drive the real SDK."""
+    openai = pytest.importorskip("openai")
+    sdk = openai.OpenAI(base_url="http://testserver/v1", api_key="unused", http_client=client)
+
+    assert [m.id for m in sdk.models.list()] == ["sme-auto", "sme-math", "sme-code", "sme-general"]
+
+    done = sdk.chat.completions.create(
+        model="sme-auto", messages=[{"role": "user", "content": "Capital of Canada?"}]
+    )
+    assert done.choices[0].message.content == "Ottawa is the capital of Canada."
+    assert done.usage is not None and done.usage.total_tokens > 0
+
+    text, usage = "", None
+    for chunk in sdk.chat.completions.create(
+        model="sme-general",
+        messages=[{"role": "user", "content": "Capital?"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    ):
+        if chunk.choices and chunk.choices[0].delta.content:
+            text += chunk.choices[0].delta.content
+        usage = chunk.usage or usage
+    assert text == "Ottawa is the capital of Canada."
+    assert usage is not None and usage.total_tokens > 0
+
+    with pytest.raises(openai.NotFoundError):
+        sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "x"}])
+
+
+def test_build_question_truncates_an_oversized_system_prompt_instead_of_dropping_it() -> None:
+    from app.api.endpoints.openai_compat import TRUNCATED, ChatMessage, build_question
+    from app.schemas.request import MAX_QUESTION_LEN
+
+    folded = build_question(
+        [
+            ChatMessage(role="system", content="RULES " + "s" * 9000),
+            ChatMessage(role="user", content="earlier"),
+            ChatMessage(role="assistant", content="reply"),
+            ChatMessage(role="user", content="final question?"),
+        ]
+    )
+    assert folded is not None and len(folded) <= MAX_QUESTION_LEN
+    assert folded.startswith("Instructions:\nRULES ") and TRUNCATED in folded
+    assert folded.endswith("Question:\nfinal question?")
+
+
+def test_build_question_is_linear_in_the_transcript() -> None:
+    import time
+
+    from app.api.endpoints.openai_compat import ChatMessage, build_question
+
+    turns = [ChatMessage(role="user", content="x" * 500) for _ in range(20_000)]
+    start = time.perf_counter()
+    folded = build_question([*turns, ChatMessage(role="user", content="last?")])
+    assert time.perf_counter() - start < 2.0  # the old re-render loop took minutes
+    assert folded is not None and folded.endswith("last?")

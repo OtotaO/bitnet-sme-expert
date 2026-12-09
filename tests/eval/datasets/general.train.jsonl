@@ -5,7 +5,7 @@
 {"question": "What year did World War II end?", "must_contain": ["1945"]}
 {"question": "What is the chemical symbol for gold?", "must_contain": ["Au"]}
 {"question": "What is the tallest mountain in the world above sea level?", "must_contain": ["Everest"]}
-{"question": "What is the speed of light in a vacuum, in meters per second?", "must_contain": ["299"]}
+{"question": "What is the speed of light in a vacuum, in meters per second?", "must_contain": ["299,792,458", "299792458", "299 792 458", "299,792", "2.998", "3 x 10^8", "3 × 10^8", "3e8"]}
 {"question": "Who developed the theory of general relativity?", "must_contain": ["Einstein"]}
 {"question": "What is the smallest country in the world by area?", "must_contain": ["Vatican"]}
 {"question": "What gas do plants absorb from the atmosphere during photosynthesis?", "must_contain": ["carbon dioxide", "co2"]}

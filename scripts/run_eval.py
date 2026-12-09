@@ -48,7 +48,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
-from app.llm import configure_dspy
+from app.llm import configure_dspy, get_lm
 from tests.eval.exec import code_exec_metric
 from tests.eval.judge import general_judge_metric
 from tests.eval.loader import DOMAIN_INPUTS, load_split
@@ -105,8 +105,8 @@ def _set_per_role_lm(domain: str, lm: str | None) -> None:
 def _pin_temperature(temperature: float) -> None:
     """Pin every role's sampling temperature for a reproducible eval.
 
-    The programs evaluate under the ambient (general-role) LM, but we set every
-    role so the result is deterministic regardless of which LM ends up serving.
+    Each domain is evaluated under its own role LM (as in serving); the judge
+    role is pinned too so a judged score does not add sampling noise.
     """
     for role in _ALL_ROLES:
         os.environ[f"DSPY_LM_{role.upper()}_TEMPERATURE"] = str(temperature)
@@ -144,7 +144,12 @@ def run_domain(
     program, examples, metric, label, dataset = _build(domain, grader)
     n = len(examples)
     evaluator = dspy.Evaluate(devset=examples, num_threads=num_threads, display_progress=False)
-    outcome = evaluator(program, metric=metric)
+    # Run under the domain's own role LM, exactly as serving does. Without this
+    # every domain would silently run on the ambient (general-role) model and
+    # `--lm` would only take effect for `general`.
+    lm = get_lm(domain)
+    with dspy.context(lm=lm):
+        outcome = evaluator(program, metric=metric)
     # Count from the per-item results rather than back-deriving from the rounded
     # percentage; every metric here is 0/1 per item.
     scores = [float(score or 0.0) for _example, _prediction, score in outcome.results]
@@ -163,6 +168,7 @@ def run_domain(
         "split": "holdout",
         "dataset": dataset,
         "metric": label,
+        "lm": getattr(lm, "model", "unknown"),
         "n": n,
         "successes": successes,
         "score": round(score, 4),

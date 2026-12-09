@@ -104,19 +104,23 @@ def main() -> int:
 
     print(f"\n=== {args.domain} / {args.optimizer} ===")
     print(f"Train size: {len(trainset)}  |  Holdout size: {len(holdout)}")
+    # Compile and score under the domain's own role LM — the model the expert
+    # serves with — so the receipt names the model that actually ran.
     role = spec.get("artifact", args.domain)
-    print(f"Default LM: {getattr(get_lm(role), 'model', 'unknown')}")
+    lm = get_lm(role)
+    print(f"LM ({role} role): {getattr(lm, 'model', 'unknown')}")
 
     baseline_program = program_cls()
-    baseline_score = _baseline(baseline_program, holdout, metric)
-    print(f"Baseline holdout score: {baseline_score:.4f}")
+    with dspy.context(lm=lm):
+        baseline_score = _baseline(baseline_program, holdout, metric)
+        print(f"Baseline holdout score: {baseline_score:.4f}")
 
-    if args.optimizer == "miprov2":
-        compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
-    else:
-        compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
+        if args.optimizer == "miprov2":
+            compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
+        else:
+            compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
 
-    optimized_score = _baseline(compiled, holdout, metric)
+        optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")
     print(f"Holdout delta: {optimized_score - baseline_score:+.4f}")
 
@@ -130,7 +134,7 @@ def main() -> int:
         "domain": args.domain,
         "optimizer": args.optimizer,
         "auto": args.auto,
-        "lm": getattr(get_lm(role), "model", "unknown"),
+        "lm": getattr(lm, "model", "unknown"),
         "split": "train->holdout",
         "baseline": baseline_score,
         "optimized": optimized_score,
