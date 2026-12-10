@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -29,8 +33,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# Stop proxies (nginx et al.) from buffering the event stream.
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def sse(event: str, data: dict[str, Any]) -> str:
+    """Format one Server-Sent Event frame."""
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
 @router.get(
@@ -64,7 +77,7 @@ async def list_experts(
                 domain=ExpertDomain(e["domain"]),
                 description=e["description"],
                 model=e["model"],
-                version="3.0.0",
+                version=settings.API_VERSION,
                 is_custom=e.get("is_custom", False),
                 metadata=e.get("metadata", {}),
             )
@@ -81,12 +94,12 @@ async def list_experts(
 )
 @limiter.limit(settings.RATE_LIMIT)
 async def query_expert(
-    http_request: Request,
-    request: QueryRequest,
+    request: Request,
+    body: QueryRequest,
     expert_service: ExpertService = Depends(get_expert_service),
 ) -> QueryResponse:
     query_id = f"qry_{uuid.uuid4().hex[:12]}"
-    if not request.question.strip():
+    if not body.question.strip():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Question cannot be empty",
@@ -94,28 +107,15 @@ async def query_expert(
 
     start = _now()
 
-    # Resolve the domain: explicit > DSPy router classifier.
-    if request.domain is not None:
-        domain = request.domain
-        confidence = 1.0
-    else:
-        domain, confidence = await expert_service.route(request.question)
-
-    experts = await expert_service.get_experts_by_domain(domain)
-    if not experts:
-        # Fall back to whatever's available.
-        all_experts = await expert_service.get_all_experts()
-        if not all_experts:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="No experts available",
-            )
-        expert = next(iter(all_experts.values()))
-    else:
-        expert = experts[0]
+    try:
+        expert, domain, confidence = await expert_service.select_expert(body.question, body.domain)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
 
     expert_response = await expert_service.query_expert(
-        expert_id=expert.id, request=request, context=request.context
+        expert_id=expert.id, request=body, context=body.context
     )
 
     processing_time = (_now() - start).total_seconds()
@@ -132,12 +132,88 @@ async def query_expert(
             response=expert_response.get("response", ""),
             confidence=float(metadata.get("confidence", confidence) or 0.0),
             model=metadata.get("model", "unknown"),
-            tokens_used=int(metadata.get("tokens_used", 0) or 0),
+            tokens_used=int(expert_response.get("tokens_used", 0) or 0),
             processing_time=processing_time,
             metadata={**metadata, "routed_domain": domain.value, "routing_confidence": confidence},
             sources=expert_response.get("sources", []),
         ),
     )
+
+
+@router.post(
+    "/query/stream",
+    summary="Query an expert, streaming the answer as Server-Sent Events",
+    tags=["Query"],
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+@limiter.limit(settings.RATE_LIMIT)
+async def query_expert_stream(
+    request: Request,
+    body: QueryRequest,
+    expert_service: ExpertService = Depends(get_expert_service),
+) -> StreamingResponse:
+    """Same contract as ``/query``, delivered incrementally.
+
+    Events: ``meta`` (query id + routing, sent before any model output),
+    ``delta`` (``{"text": ...}`` — concatenate for the answer), ``done`` (the full
+    ``ExpertResponse``), or ``error``.
+    """
+    if not body.question.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question cannot be empty",
+        )
+    query_id = f"qry_{uuid.uuid4().hex[:12]}"
+    try:
+        expert, domain, confidence = await expert_service.select_expert(body.question, body.domain)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+
+    async def events() -> AsyncIterator[str]:
+        start = _now()
+        yield sse(
+            "meta",
+            {
+                "query_id": query_id,
+                "expert_id": expert.id,
+                "expert_name": expert.name,
+                "domain": expert.domain.value,
+                "routing_confidence": confidence,
+            },
+        )
+        try:
+            async for event in expert_service.stream_expert(expert.id, body):
+                if event["type"] == "delta":
+                    yield sse("delta", {"text": event["text"]})
+                    continue
+                result = event["result"]
+                metadata = result.get("metadata", {})
+                payload = ExpertResponse(
+                    expert_id=expert.id,
+                    expert_name=expert.name,
+                    domain=expert.domain,
+                    response=result.get("response", ""),
+                    confidence=float(metadata.get("confidence", confidence) or 0.0),
+                    model=metadata.get("model", "unknown"),
+                    tokens_used=int(result.get("tokens_used", 0) or 0),
+                    processing_time=(_now() - start).total_seconds(),
+                    metadata={
+                        **metadata,
+                        "routed_domain": domain.value,
+                        "routing_confidence": confidence,
+                    },
+                    sources=result.get("sources", []),
+                )
+                yield sse("done", {"query_id": query_id, "data": payload.model_dump(mode="json")})
+        except Exception as exc:
+            # Headers are already sent, so the failure has to travel in-band.
+            logger.exception("query.stream.failed", extra={"query_id": query_id})
+            yield sse("error", {"query_id": query_id, "error": type(exc).__name__})
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.post(
@@ -148,14 +224,14 @@ async def query_expert(
 )
 @limiter.limit(settings.RATE_LIMIT)
 async def collaborate(
-    http_request: Request,
-    request: CollaborateRequest,
+    request: Request,
+    body: CollaborateRequest,
     expert_service: ExpertService = Depends(get_expert_service),
 ) -> CollaborateResponse:
     query_id = f"col_{uuid.uuid4().hex[:12]}"
     start = _now()
 
-    raw = await expert_service.collaborate(request, context=request.context)
+    raw = await expert_service.collaborate(body, context=body.context)
 
     successful: dict[str, ExpertResponse] = {}
     for expert_id, payload in raw.items():
@@ -170,7 +246,7 @@ async def collaborate(
             response=payload.get("response", ""),
             confidence=float(metadata.get("confidence", 1.0) or 1.0),
             model=metadata.get("model", "unknown"),
-            tokens_used=int(metadata.get("tokens_used", 0) or 0),
+            tokens_used=int(payload.get("tokens_used", 0) or 0),
             processing_time=float(metadata.get("processing_time", 0.0) or 0.0),
             metadata=metadata,
             sources=payload.get("sources", []),

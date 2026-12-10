@@ -6,7 +6,65 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-09
+
+### Fixed
+- **`POST /api/v1/query` and `/api/v1/collaborate` returned 500 on every real
+  HTTP request.** SlowAPI requires the Starlette request to be the argument
+  literally named `request`; the handlers bound the JSON body to that name.
+  Unit tests called the handlers directly and never saw it. Found by the new
+  end-to-end tests, which now cover it.
+- **Request `max_tokens` / `temperature` / `top_p` were accepted and ignored.**
+  They are now applied to the call. They default to "unset" (the expert's
+  configured defaults) rather than the old silent `150 / 0.7 / 0.9`.
+- **`tokens_used` was always 0.** Responses now report real usage, with a
+  prompt/completion split under `metadata.usage`.
+- **Code answers could be double-fenced, and non-Python answers were labelled
+  `python`.** A fence the model wraps around the `code` field is unwrapped, and
+  the response carries the resolved language.
+- **General-domain grader false positives.** Needles are matched as words
+  (`Ag` no longer matches "image", `6` no longer matches "1600").
+- `mypy app` was aborting on a module-mapping error and reporting nothing
+  (masked by `continue-on-error`). It runs again; its findings remain advisory.
+
 ### Added
+- **Token streaming**: `POST /api/v1/query/stream` (Server-Sent Events), built on
+  `dspy.streamify`. Deltas are real model tokens for the answer field(s).
+- **OpenAI-compatible API**: `GET /v1/models`, `POST /v1/chat/completions`
+  (streaming and non-streaming, usage included). Models: `sme-auto`,
+  `sme-math`, `sme-code`, `sme-general`. Tested with the official `openai` SDK
+  (`tests/test_api_e2e.py`). Tool calls, `n>1`, logprobs and multimodal input are not implemented.
+- **Provider fallback chains**: `DSPY_LM_<ROLE>_FALLBACKS=a,b@api_base` wires
+  the previously reserved `LMSpec.fallbacks` into LiteLLM's native fallbacks. A
+  fallback never inherits the primary's endpoint or key, and is not visible in
+  the response's `model` field.
+- `run_eval.py` and `optimize.py` now run each domain under its own role LM, as
+  serving does. Previously every domain ran on the general-role model, so
+  `--lm` only took effect for `general` and a receipt could name a model that
+  did not run. (CI passes one `--lm` for all domains, so the model it measures
+  is unchanged; each role's own token limit now applies.)
+- **MCP over streamable HTTP**: `dspy-sme-mcp --transport streamable-http`
+  (loopback by default; no built-in auth).
+- **Execution-graded code eval is the CI gate.** `tests/eval/datasets/
+  code_exec.{train,holdout}.jsonl` (20 / 50 tasks), each with a reference
+  solution that the unit tests verify against its own assertions.
+  `run_eval.py --code-metric exec`, `make optimize-code-exec`.
+- **LLM-as-judge for `general`** (`--general-metric judge`, `DSPY_LM_JUDGE`),
+  opt-in. Fails closed on an unparseable verdict.
+- **Wilson-lower-bound gating** (`--gate lower`), opt-in.
+- Eval results list the failing holdout items and the grader used; the PR
+  comment shows both.
+- **Offline end-to-end testing**: `mock_lms` / `client` fixtures (LiteLLM
+  `mock_response`, so streaming and usage are exercised for real), and
+  `make demo-offline` with `scripts/fake_llm_server.py` for a live server with
+  no keys.
+
+### Not yet measured
+The new graders were built without access to a provider key. No score is
+claimed for the `exec` code grader, the word-anchored general grader, the judge,
+or lower-bound gating until a receipt is committed.
+
+### Added (earlier, unreleased)
 - **Substrate-agnostic deployment playbook** (`docs/deployment-modal-hf.md`).
   Documents four first-class substrates side by side — HF Inference Providers,
   Modal-hosted vLLM, BitNet local, and frontier APIs — with copy-paste env
@@ -110,6 +168,7 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial v2.0 baseline documented for multi-expert architecture and
   deployment workflows.
 
-[Unreleased]: https://github.com/ototao/bitnet-sme-expert/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/ototao/bitnet-sme-expert/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/ototao/bitnet-sme-expert/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/ototao/bitnet-sme-expert/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/ototao/bitnet-sme-expert/releases/tag/v2.0.0

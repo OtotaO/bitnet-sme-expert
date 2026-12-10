@@ -55,7 +55,7 @@ class Settings(BaseSettings):
 
     # Application identity
     APP_NAME: str = "DSPy SME Expert"
-    API_VERSION: str = "3.0.0"
+    API_VERSION: str = "3.1.0"
     API_PREFIX: str = "/api/v1"
     DESCRIPTION: str = "DSPy-powered multi-expert SME system with FastAPI, MLflow, and LiteLLM."
 

@@ -1,12 +1,15 @@
 """End-to-end DSPy evaluation against gold sets.
 
 Run with ``RUN_EVAL=1 pytest tests/eval``. Requires provider API keys. The
-metrics are deliberately simple — exact match for math, substring containment
-for code/general. The point of this file is to give optimizers (MIPROv2, GEPA)
-a callable that grades a prediction, not to be a strict benchmark.
+metrics here are the cheap, deterministic ones — sympy equality for math, token
+containment for code, word-anchored needle matching for general. The stricter
+graders live next door: ``exec.py`` (runs the generated code against assertions)
+and ``judge.py`` (LLM-as-judge for general).
 """
 
 from __future__ import annotations
+
+import re
 
 import dspy
 import pytest
@@ -61,11 +64,34 @@ def code_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) ->
     return float(all(needle in code for needle in needles))
 
 
+def needle_in(needle: str, text: str) -> bool:
+    """Whether ``needle`` occurs in ``text`` as a word, not as a stray substring.
+
+    Plain substring matching false-positives badly on short needles: ``"Ag"``
+    is inside "im**ag**e", ``"6"`` inside "1**6**00". So:
+
+    * short (<= 3 chars) or numeric needles must match as a whole token, and a
+      short needle containing an uppercase letter (a chemical symbol such as
+      ``Ag``) is matched case-sensitively;
+    * longer needles must start at a word boundary but may be a stem
+      (``mitochond`` matches "mitochondria"), case-insensitively.
+    """
+    numeric = needle.replace(",", "").replace(".", "").isdigit()
+    short = len(needle) <= 3
+    pattern = r"(?<![A-Za-z0-9])" + re.escape(needle)
+    if short or numeric:
+        pattern += r"(?![A-Za-z0-9])"
+    if numeric:
+        pattern = r"(?<![0-9][.,])" + pattern + r"(?![.,][0-9])"
+    flags = 0 if (short and not numeric and needle != needle.lower()) else re.IGNORECASE
+    return re.search(pattern, text, flags) is not None
+
+
 def general_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) -> float:
-    """1.0 if any required substring appears in the answer."""
-    answer = str(getattr(prediction, "answer", "")).lower()
+    """1.0 if any gold needle appears in the answer (see :func:`needle_in`)."""
+    answer = str(getattr(prediction, "answer", ""))
     needles = example.must_contain  # type: ignore[attr-defined]
-    return float(any(needle.lower() in answer for needle in needles))
+    return float(any(needle_in(needle, answer) for needle in needles))
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +113,24 @@ def test_code_baseline(code_examples) -> None:
     score = to_fraction(evaluator(program, metric=code_metric))
     print(f"\nCodeProgram baseline (holdout): {score:.2f}")
     assert score >= 0.6, f"baseline code score too low: {score}"
+
+
+def test_code_exec_baseline() -> None:
+    """Execution-graded code baseline. Runs model-written code: RUN_CODE_EXEC=1."""
+    import os
+
+    if os.environ.get("RUN_CODE_EXEC") != "1":
+        pytest.skip("executes model-written code; set RUN_CODE_EXEC=1 to run")
+    from tests.eval.exec import code_exec_metric
+    from tests.eval.loader import load_split
+
+    program = CodeProgram()
+    evaluator = dspy.Evaluate(
+        devset=load_split("code_exec", "holdout"), num_threads=4, display_progress=True
+    )
+    score = to_fraction(evaluator(program, metric=code_exec_metric))
+    print(f"\nCodeProgram exec baseline (holdout): {score:.2f}")
+    assert score >= 0.6, f"baseline code exec score too low: {score}"
 
 
 def test_general_baseline(general_examples) -> None:

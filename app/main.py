@@ -15,15 +15,19 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Request, status
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.api.endpoints import api_router
+from app.api.endpoints.openai_compat import openai_error
+from app.api.endpoints.openai_compat import router as openai_router
 from app.auth import require_role
 from app.bootstrap import register_experts
 from app.config import settings
+from app.core.exceptions import validation_exception_handler
 from app.database import Base, engine, init_db
 from app.limiter import limiter
 from app.llm import configure_dspy
@@ -89,15 +93,52 @@ app = FastAPI(
 )
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 setup_cors(app)
 setup_error_handling(app)
+
+
+def _is_openai_path(request: Request) -> bool:
+    return request.url.path.startswith("/v1/")
+
+
+async def _rate_limited(request: Request, exc: Exception) -> Response:
+    """429 handler. ``/v1`` clients get the OpenAI error shape and a Retry-After."""
+    assert isinstance(exc, RateLimitExceeded)
+    if not _is_openai_path(request):
+        return _rate_limit_exceeded_handler(request, exc)
+    try:
+        retry_after = str(int(exc.limit.limit.get_expiry()))
+    except Exception:
+        retry_after = "60"
+    return openai_error(
+        429,
+        f"Rate limit exceeded: {exc.detail}",
+        "rate_limit_exceeded",
+        kind="rate_limit_error",
+        headers={"Retry-After": retry_after},
+    )
+
+
+async def _invalid_request(request: Request, exc: Exception) -> Response:
+    """Body-validation handler. ``/v1`` clients get the OpenAI error shape."""
+    if not _is_openai_path(request) or not isinstance(exc, RequestValidationError):
+        return await validation_exception_handler(request, exc)
+    first = exc.errors()[0] if exc.errors() else {}
+    where = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+    message = f"{where}: {first.get('msg', 'invalid request')}" if where else "Invalid request."
+    return openai_error(400, message, "invalid_request")
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limited)
+app.add_exception_handler(RequestValidationError, _invalid_request)
 # Authorization is enforced per-route via Depends(require_role(...)), not here —
 # see app/auth.py. (No AuthzMiddleware: path-prefix matching is bypass-prone.)
 app.middleware("http")(LoggingMiddleware())
 
 app.include_router(api_router, prefix=settings.API_PREFIX)
+# OpenAI-compatible surface at the conventional /v1 root (base_url=http://host/v1).
+app.include_router(openai_router, prefix="/v1")
 
 
 # ---------------------------------------------------------------------------

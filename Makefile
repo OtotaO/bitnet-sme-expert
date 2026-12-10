@@ -1,5 +1,5 @@
 # dspy-sme-expert — Makefile (uv-based)
-.PHONY: help install dev test test-eval lint format check build run optimize-math optimize-code optimize-general optimize-math-gepa eval-receipt bitnet-setup bitnet-serve bitnet-demo modal-deploy modal-serve modal-finetune rag-install rag-index rag-up rag-clean clean
+.PHONY: help install dev test test-eval lint format check build run optimize-math optimize-code optimize-general optimize-code-exec optimize-math-gepa demo-offline mcp-http eval-receipt bitnet-setup bitnet-serve bitnet-demo modal-deploy modal-serve modal-finetune rag-install rag-index rag-up rag-clean clean
 
 help: ## Show this help message
 	@echo "dspy-sme-expert — Development Commands"
@@ -9,6 +9,12 @@ help: ## Show this help message
 install: ## Install all dependencies (dev + extras) via uv
 	uv sync --all-extras
 	uv run pre-commit install || true
+
+demo-offline: ## Run the full stack against a stand-in LLM (no provider keys)
+	./scripts/demo_offline.sh
+
+mcp-http: ## Serve the MCP server over streamable HTTP on 127.0.0.1:8765
+	uv run dspy-sme-mcp --transport streamable-http
 
 dev: ## Run the FastAPI server with hot reload
 	uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -42,6 +48,9 @@ optimize-math: ## Compile the math program (MIPROv2 light)
 
 optimize-code: ## Compile the code program
 	uv run python scripts/optimize.py --domain code --optimizer miprov2 --auto light
+
+optimize-code-exec: ## Compile the code program against the execution grader (runs model-written code)
+	uv run python scripts/optimize.py --domain code_exec --optimizer miprov2 --auto light
 
 optimize-general: ## Compile the general program
 	uv run python scripts/optimize.py --domain general --optimizer miprov2 --auto light

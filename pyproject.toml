@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dspy-sme-expert"
-version = "3.0.0"
+version = "3.1.0"
 description = "DSPy-powered multi-expert SME system with FastAPI, MLflow tracing, LiteLLM routing, and optional bitnet.cpp local inference"
 authors = [{ name = "SUM Equities", email = "hi@sumequities.com" }]
 readme = "README.md"

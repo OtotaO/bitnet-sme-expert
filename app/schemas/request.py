@@ -19,11 +19,18 @@ class QueryRequest(BaseModel):
     domain: ExpertDomain | None = Field(
         None, description="Specific expert domain to query (auto-detected if not provided)"
     )
-    max_tokens: int = Field(
-        150, ge=10, le=2048, description="Maximum number of tokens in the response"
+    max_tokens: int | None = Field(
+        None,
+        ge=16,
+        le=8192,
+        description="Completion token cap for this request (omit for the expert's default)",
     )
-    temperature: float = Field(0.7, ge=0.0, le=2.0, description="Sampling temperature")
-    top_p: float = Field(0.9, ge=0.0, le=1.0, description="Nucleus sampling parameter")
+    temperature: float | None = Field(
+        None, ge=0.0, le=2.0, description="Sampling temperature (omit for the expert's default)"
+    )
+    top_p: float | None = Field(
+        None, ge=0.0, le=1.0, description="Nucleus sampling parameter (omit for the default)"
+    )
     context: dict[str, Any] | None = Field(
         None, description="Additional context for the expert to consider"
     )
@@ -39,11 +46,18 @@ class CollaborateRequest(BaseModel):
         default_factory=list,
         description="List of expert domains to consult (all available experts if empty)",
     )
-    max_tokens: int = Field(
-        100, ge=10, le=1024, description="Maximum number of tokens per expert response"
+    max_tokens: int | None = Field(
+        None,
+        ge=16,
+        le=8192,
+        description="Completion token cap per expert (omit for the expert's default)",
     )
-    temperature: float = Field(0.7, ge=0.0, le=2.0, description="Sampling temperature")
-    top_p: float = Field(0.9, ge=0.0, le=1.0, description="Nucleus sampling parameter")
+    temperature: float | None = Field(
+        None, ge=0.0, le=2.0, description="Sampling temperature (omit for the expert's default)"
+    )
+    top_p: float | None = Field(
+        None, ge=0.0, le=1.0, description="Nucleus sampling parameter (omit for the default)"
+    )
     context: dict[str, Any] | None = Field(
         None, description="Additional context for the experts to consider"
     )

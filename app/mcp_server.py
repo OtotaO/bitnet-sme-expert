@@ -6,10 +6,11 @@ hosts (Claude Desktop, IDEs, etc.), so this lets any MCP client route questions
 to the math / code / general experts behind the same DSPy programs the HTTP API
 uses.
 
-Run it over stdio (the usual transport for local MCP hosts):
+Run it over stdio (the usual transport for local MCP hosts), or over streamable
+HTTP for remote clients:
 
-    uv run dspy-sme-mcp          # console script
-    uv run python -m app.mcp_server
+    uv run dspy-sme-mcp                                # stdio
+    uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 
 Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
 """
@@ -17,11 +18,14 @@ Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from app.schemas.base import ExpertDomain
 from app.services.expert_service import ExpertService
 
 mcp = FastMCP("dspy-sme-expert")
+
+_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 
 _service: ExpertService | None = None
 
@@ -51,19 +55,12 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
         return f"Unknown domain {domain!r}. Valid: {', '.join(_DOMAINS)} (or omit to auto-route)."
 
     service = await _get_service()
-    if domain is not None:
-        target = ExpertDomain(domain)
-    else:
-        target, _confidence = await service.route(question)
-
-    experts = await service.get_experts_by_domain(target)
-    if not experts:
-        all_experts = await service.get_all_experts()
-        if not all_experts:
-            return "No experts are available."
-        expert = next(iter(all_experts.values()))
-    else:
-        expert = experts[0]
+    try:
+        expert, _domain, _confidence = await service.select_expert(
+            question, ExpertDomain(domain) if domain is not None else None
+        )
+    except LookupError:
+        return "No experts are available."
 
     result = await expert.generate(question, context={})
     return str(result.get("response", ""))
@@ -76,9 +73,45 @@ async def list_experts() -> list[dict]:
     return await service.list_experts()
 
 
-def main() -> None:
-    """Console-script entry point — serve over stdio."""
-    mcp.run()
+def main(argv: list[str] | None = None) -> None:
+    """Console-script entry point.
+
+    Serves over stdio by default (what local MCP hosts launch). Pass
+    ``--transport streamable-http`` to serve remote clients over HTTP at
+    ``http://<host>:<port>/mcp``. The HTTP transport has no built-in auth —
+    bind it to localhost or put it behind an authenticating proxy. Requests
+    whose Host header is not loopback are rejected unless it is listed with
+    ``--allowed-host`` (a wildcard bind alone does not open that up).
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="dspy-sme-mcp", description=__doc__)
+    parser.add_argument("--transport", choices=["stdio", "streamable-http", "sse"], default="stdio")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: loopback)")
+    parser.add_argument("--port", type=int, default=8765, help="HTTP bind port")
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="Extra Host header value to accept (repeatable), e.g. sme.example.com:* — "
+        "needed when binding a non-loopback --host or serving behind a proxy.",
+    )
+    args = parser.parse_args(argv)
+
+    mcp.settings.host = args.host
+    mcp.settings.port = args.port
+    # The SDK fixes its DNS-rebinding allow-list when the server object is built
+    # (at import, for loopback). Changing the bind host afterwards does not
+    # widen it, so every non-loopback request would be rejected. Keep the
+    # protection on and extend the allow-list explicitly instead.
+    hosts = [*_LOOPBACK_HOSTS, *args.allowed_host]
+    mcp.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"{scheme}://{h}" for h in hosts for scheme in ("http", "https")],
+    )
+    mcp.run(transport=args.transport)
 
 
 if __name__ == "__main__":

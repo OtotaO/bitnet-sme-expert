@@ -31,6 +31,9 @@ DATA_DIR = Path(__file__).parent / "datasets"
 DOMAIN_INPUTS: dict[str, tuple[str, ...]] = {
     "math": ("question",),
     "code": ("request", "language"),
+    # Execution-graded code set: each row carries a ``test`` (assertions) and a
+    # reference ``code`` solution that is verified against it in the unit tests.
+    "code_exec": ("request", "language"),
     "general": ("question",),
 }
 

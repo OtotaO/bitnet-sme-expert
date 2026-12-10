@@ -7,6 +7,7 @@ from typing import Any
 import dspy
 
 from ..dspy_modules import CodeProgram
+from ..dspy_modules.code_module import _infer_language
 from ..schemas.base import ExpertDomain
 from .base_expert import DSPyExpert
 
@@ -16,19 +17,25 @@ class CodeExpert(DSPyExpert):
 
     DOMAIN = ExpertDomain.CODE
     LM_ROLE = "code"
+    STREAM_FIELDS = ("explanation", "code")
+    UNFENCE_FIELDS = ("code",)
 
     def _build_program(self) -> dspy.Module:
         return CodeProgram()
 
-    async def _invoke(self, input_text: str, context: dict[str, Any], **_: Any) -> dspy.Prediction:
-        assert self.program is not None
-        language = (context or {}).get("language")
-        return await self.program(request=input_text, language=language)
+    def _program_inputs(self, input_text: str, context: dict[str, Any]) -> dict[str, Any]:
+        language = (context or {}).get("language") or _infer_language(input_text)
+        return {"request": input_text, "language": language}
+
+    def _stream_wrap(self, field: str, inputs: dict[str, Any]) -> tuple[str, str]:
+        if field == "code":
+            return (f"\n\n```{inputs['language']}\n", "\n```")
+        return ("", "")
 
     def _format_prediction(self, prediction: dspy.Prediction) -> dict[str, Any]:
         explanation = getattr(prediction, "explanation", "")
         code = getattr(prediction, "code", "")
-        language = getattr(prediction, "language", "python")
+        language = getattr(prediction, "language", None) or "python"
         parts: list[str] = []
         if explanation:
             parts.append(explanation)

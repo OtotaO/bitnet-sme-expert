@@ -2,8 +2,10 @@
 
 **DSPy-powered multi-expert SME system.** A FastAPI service that routes
 questions to domain-specialist `dspy.Module`s (math, code, general), with
-LiteLLM provider routing, MLflow tracing, agentic hybrid RAG, and a
-`dspy.Evaluate` harness driving MIPROv2 / GEPA optimization.
+LiteLLM provider routing with fallback chains, token streaming, an
+**OpenAI-compatible endpoint** and an **MCP server** over the same experts,
+MLflow tracing, agentic hybrid RAG, and a `dspy.Evaluate` harness driving
+MIPROv2 / GEPA optimization behind a held-out, execution-graded CI gate.
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-green?logo=fastapi)](https://fastapi.tiangolo.com)
@@ -101,6 +103,45 @@ One-shot query without spinning up the server:
 uv run dspy-sme query "What is the derivative of x^3 + 2x?" --domain math
 ```
 
+No provider key yet? `make demo-offline` runs the whole service against a
+stand-in LLM (`scripts/fake_llm_server.py`). The answers are placeholders, but
+routing, streaming, token accounting and the OpenAI-compatible API all run for
+real — useful for integration work. (To exercise a fallback chain by hand, the
+stand-in server fails any model named `...always-fails`.)
+
+## Use it from any OpenAI client
+
+The experts are served as OpenAI "models", so anything that speaks the OpenAI
+API (the `openai` SDK, LiteLLM, Open WebUI, an IDE plugin, another DSPy program)
+can use them by changing `base_url`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+stream = client.chat.completions.create(
+    model="sme-auto",  # or sme-math / sme-code / sme-general
+    messages=[{"role": "user", "content": "Integrate x * e^x"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+`sme-auto` routes with the DSPy router; the others pin a domain. Scope, stated
+plainly: text chat completions (streaming and non-streaming) with token usage.
+Tool calls, `n > 1`, logprobs and multimodal parts are not implemented, and
+because each expert is a single-question program, a multi-turn `messages` array
+is folded into one prompt (system text and earlier turns become context for the
+last user message) rather than run as a native chat loop.
+
+The native API streams too: `POST /api/v1/query/stream` returns Server-Sent
+Events (`meta` → `delta`… → `done`), where the deltas are real model tokens for
+the answer field, not a buffered reply cut into pieces. `done` carries the
+authoritative full response. Unlike the non-streaming path, a completion that
+cannot be parsed (for example one cut off by a very small `max_tokens`) ends
+the stream with an `error` event rather than being retried.
+
 ## Optimization loop
 
 ```bash
@@ -133,7 +174,8 @@ can't be an overfit-to-the-eval-set artifact (`tests/eval/loader.py`):
 | Domain | Train | Holdout | Pass threshold (holdout) |
 | --- | ---: | ---: | ---: |
 | math | 50 | 50 | 0.60 |
-| code | 50 | 50 | 0.60 |
+| code (`substring` grader) | 50 | 50 | 0.60 |
+| code (`exec` grader, `code_exec` set) | 20 | 50 | 0.60 |
 | general | 50 | 50 | 0.70 |
 
 `scripts/optimize.py` compiles on `train` and scores on `holdout`, writing a
@@ -142,6 +184,33 @@ delta, LM, split sizes). The `Eval` workflow runs `scripts/run_eval.py` against
 the holdout set on every PR to `main` as a required check (see
 `.github/workflows/eval.yml`). Eval is pinned to `temperature=0` so scores are
 reproducible.
+
+**Graders.** Each domain has a cheap deterministic grader and, where that one is
+too lenient, a stricter one:
+
+| Domain | Default grader | Stricter grader |
+| --- | --- | --- |
+| math | sympy equality with the gold answer | — |
+| code | `substring`: required tokens appear in the code | `--code-metric exec`: **run** the generated code against committed assertions (`tests/eval/exec.py`) |
+| general | `needle`: a gold term appears as a word | `--general-metric judge`: LLM-as-judge (`tests/eval/judge.py`, `DSPY_LM_JUDGE`) |
+
+The CI gate grades **code by execution**: 50 held-out tasks (algorithms, parsing,
+small classes, edge cases), each with a reference solution that the unit tests
+verify against its own assertions, so a bad gold test can't silently cap the
+score. `exec` runs model-written code on the machine doing the eval, which is
+why it is an explicit flag locally rather than the default. The child process
+gets a timeout, rlimits, its own process group and a minimal environment, and —
+where unprivileged namespaces are available — its own PID, network and user
+namespaces. Where they are not, it is an ordinary process of the same user:
+the minimal environment is hygiene, not a security boundary, and the code
+could reach the network or the parent's `/proc` environment. Treat it as
+suitable for a model's output on committed prompts, not for hostile code.
+
+`--gate lower` gates on the 95% Wilson **lower bound** instead of the point
+estimate. It is opt-in because at N=50 the interval is wide (0.62 has a lower
+bound of 0.48); use it once a domain clears its threshold with room to spare.
+Every result also lists which holdout items failed, so a regression is
+debuggable from the CI artifact without re-running the eval.
 
 ### Committed receipts (`openai/gpt-4o-mini`, temp 0, 2026-06-04)
 
@@ -154,9 +223,19 @@ Baseline holdout scores (no compiled program loaded), on the 50-item holdouts:
 | general | 50 | 1.00 | 0.70 | ✅ |
 
 Math sits just above its threshold on the harder 50-item set (it scored 0.73 on
-the earlier easy 15), so the gate genuinely bites. Code and general saturate the
-substring metrics at 1.00 — those metrics are lenient proxies (see the eval
-follow-ups issue), not evidence the models are perfect.
+the earlier easy 15), so the gate genuinely bites. Code and general saturate at
+1.00 here — these rows were measured with the lenient substring graders, which
+is exactly why the stricter graders above exist; they are not evidence the
+models are perfect.
+
+> **What has and hasn't been measured.** The table above predates the `exec`
+> code grader and the word-anchored `needle` grader (which no longer counts
+> `Ag` inside "image" as a hit). The first scores under those graders come from
+> the `Eval` workflow on the PR that introduced them; no number for them is
+> claimed here until a receipt is committed. The `judge` grader and `--gate
+> lower` are implemented and unit-tested offline but have no recorded run yet.
+> General will likely still saturate under any grader: its questions are
+> closed-book trivia, so the fix there is a harder gold set, not a better judge.
 
 MIPROv2 (`auto=light`) compile — math (`eval/receipts/math-miprov2.json`):
 
@@ -171,9 +250,9 @@ committed receipt for this domain was a **−0.13** on the earlier 15-item holdo
 gold set the optimizer genuinely lifts math from 0.62 to 0.80. We kept the
 negative receipt while it stood (project policy: never massage a non-positive
 delta) and replaced it only when a bigger, honest measurement superseded it.
-`code` and `general` were not compiled: their substring metrics already saturate
-the holdout at 1.00, leaving no measurable headroom until those metrics are
-tightened.
+`code` and `general` were not compiled: their substring metrics saturated the
+holdout at 1.00, leaving no measurable headroom. Code now has that headroom to
+measure — `make optimize-code-exec` compiles against the execution grader.
 
 #### Auto-generated receipt table
 
@@ -282,8 +361,11 @@ truth regardless of whether MLflow is configured.
 | GET  | `/metrics` | Prometheus scrape endpoint |
 | GET  | `/api/v1/experts` | List registered experts |
 | POST | `/api/v1/query` | Route a question (auto or `domain=...`) |
+| POST | `/api/v1/query/stream` | Same, streamed as Server-Sent Events |
 | POST | `/api/v1/collaborate` | Fan out to several experts in parallel |
-| POST | `/api/v1/feedback` | Submit feedback on a previous query (logged, not yet persisted) |
+| POST | `/api/v1/feedback` | Submit feedback on a previous query (persisted, keyed by `query_id`) |
+| GET  | `/v1/models` | OpenAI-compatible: the experts as models |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat completions (streaming supported) |
 | POST | `/api/v1/fine-tune` | Kick off a fine-tuning job (experimental; admin-gated) |
 | GET  | `/api/v1/training/status/{job_id}` | Fine-tuning job status (experimental) |
 | GET  | `/api/v1/training/jobs` | List fine-tuning jobs (experimental) |
@@ -292,16 +374,51 @@ truth regardless of whether MLflow is configured.
 
 Interactive docs at `/docs` (Swagger) and `/redoc`.
 
+`max_tokens`, `temperature` and `top_p` on a request are applied to that call;
+omit them to use the expert's configured defaults. `max_tokens` is approximate:
+the experts produce structured completions (reasoning plus the answer), so the
+provider cap is your value plus a fixed 512-token reserve, to keep a small cap
+from cutting the completion off before the answer. The overrides are ignored for
+reasoning models, whose token and temperature settings the provider fixes. Responses report real token
+usage (`tokens_used`, and `metadata.usage` split into prompt/completion). An
+answer served from the deterministic math fast-path or from DSPy's cache
+reports 0 tokens, because none were spent.
+
+### Provider fallbacks
+
+Each role can name an ordered fallback chain, tried when the primary model
+errors (outage, rate limit, bad key):
+
+```bash
+DSPY_LM_GENERAL=openai/gpt-4o-mini
+DSPY_LM_GENERAL_FALLBACKS=anthropic/claude-haiku-4-5-20251001,gemini/gemini-2.5-flash
+```
+
+This uses LiteLLM's native `fallbacks`, so it applies to streaming too. Each
+entry is `model` or `model@api_base`. A fallback never inherits the primary's
+`API_BASE` or API key; its key comes from that provider's usual environment
+variable. Two things to know: the `model` field in a response always names the
+configured primary, so a fallback is **not** visible in the response (check the
+logs or MLflow traces), and eval receipts are per-model — an answer served by a
+fallback is not covered by the primary's receipt.
+
 ## MCP server
 
 The experts are also exposed over the [Model Context Protocol](https://modelcontextprotocol.io)
 so any MCP host (Claude Desktop, IDEs, agent runtimes) can route questions to
-them. Built on the official `mcp` SDK; install the extra and run over stdio:
+them. Built on the official `mcp` SDK; install the extra and run over stdio, or
+over streamable HTTP for remote clients:
 
 ```bash
 uv sync --extra mcp
-uv run dspy-sme-mcp          # serves over stdio
+uv run dspy-sme-mcp                                # stdio (local hosts)
+uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 ```
+
+The HTTP transport has no authentication of its own and binds to loopback by
+default; put it behind an authenticating proxy before exposing it. Requests
+with a non-loopback `Host` header are rejected unless you pass
+`--allowed-host <host>:*` (binding `--host 0.0.0.0` alone does not open it up).
 
 Tools: `ask_expert(question, domain?)` (auto-routes when `domain` is omitted)
 and `list_experts()`. The same DSPy programs back both the HTTP API and the MCP

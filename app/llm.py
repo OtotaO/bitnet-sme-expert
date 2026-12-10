@@ -27,8 +27,13 @@ logger = logging.getLogger(__name__)
 class LMSpec:
     """A single per-role LM specification.
 
-    ``fallbacks`` is reserved for a future litellm fallback-chain wiring; it is
-    not consumed by :meth:`build` today.
+    ``fallbacks`` is an ordered chain tried when the primary model errors
+    (provider outage, rate limit, bad key), via LiteLLM's native ``fallbacks``.
+    Each entry is ``"<model>"`` or ``"<model>@<api_base>"``. A fallback never
+    inherits the primary's ``api_base`` or API key — it is usually a different
+    provider, and sending it the primary's endpoint or credentials would be
+    both wrong and a leak — so its key comes from that provider's usual
+    environment variable. Sampling parameters are shared.
     """
 
     model: str
@@ -36,7 +41,7 @@ class LMSpec:
     api_key_env: str | None = None
     max_tokens: int = 1024
     temperature: float = 0.7
-    fallbacks: tuple[str, ...] = ()  # reserved; not yet wired into build()
+    fallbacks: tuple[str, ...] = ()
 
     def build(self) -> dspy.LM:
         kwargs: dict[str, object] = {
@@ -49,7 +54,37 @@ class LMSpec:
             key = os.environ.get(self.api_key_env)
             if key:
                 kwargs["api_key"] = key
-        return dspy.LM(self.model, **kwargs)
+        if not self.fallbacks:
+            return dspy.LM(self.model, **kwargs)
+        return FallbackLM(self.model, fallback_chain=self.fallbacks, **kwargs)
+
+
+def _fallback_entry(entry: str) -> dict[str, object]:
+    model, _, api_base = entry.partition("@")
+    return {"model": model.strip(), "api_base": api_base.strip() or None, "api_key": None}
+
+
+class FallbackLM(dspy.LM):
+    """A ``dspy.LM`` that attaches a fallback chain to every call.
+
+    The chain is rebuilt per call rather than stored in ``self.kwargs``: LiteLLM
+    mutates the fallback dicts it is given (it pops ``model``), so a list shared
+    across calls works exactly once.
+    """
+
+    def __init__(self, model: str, *, fallback_chain: tuple[str, ...], **kwargs: object) -> None:
+        super().__init__(model, **kwargs)
+        self.fallback_chain = tuple(fallback_chain)
+
+    def _with_chain(self, kwargs: dict[str, object]) -> dict[str, object]:
+        kwargs.setdefault("fallbacks", [_fallback_entry(e) for e in self.fallback_chain])
+        return kwargs
+
+    def forward(self, prompt=None, messages=None, **kwargs):  # type: ignore[no-untyped-def]
+        return super().forward(prompt=prompt, messages=messages, **self._with_chain(kwargs))
+
+    async def aforward(self, prompt=None, messages=None, **kwargs):  # type: ignore[no-untyped-def]
+        return await super().aforward(prompt=prompt, messages=messages, **self._with_chain(kwargs))
 
 
 _DEFAULT_SPECS: dict[str, LMSpec] = {
@@ -57,6 +92,8 @@ _DEFAULT_SPECS: dict[str, LMSpec] = {
     "math": LMSpec(model="openai/gpt-4o-mini", max_tokens=2048, temperature=0.1),
     "code": LMSpec(model="anthropic/claude-haiku-4-5-20251001", max_tokens=4096, temperature=0.2),
     "general": LMSpec(model="openai/gpt-4o-mini", max_tokens=2048, temperature=0.5),
+    # Grader for the opt-in LLM-as-judge eval metric; not used when serving.
+    "judge": LMSpec(model="openai/gpt-4o-mini", max_tokens=512, temperature=0.0),
 }
 
 
@@ -69,16 +106,25 @@ def _resolve_spec(role: str) -> LMSpec:
     The ``_TEMPERATURE`` / ``_MAX_TOKENS`` / ``_API_*`` overrides apply on their
     own too (against the default model), so e.g. eval/optimize can pin
     ``DSPY_LM_<ROLE>_TEMPERATURE=0`` for reproducible runs without restating the
-    model.
+    model. ``DSPY_LM_<ROLE>_FALLBACKS`` is a comma-separated chain of LiteLLM
+    fallbacks (``model`` or ``model@api_base``) tried in order when the primary
+    model errors.
     """
     key = role.upper()
     base = _DEFAULT_SPECS[role]
+    raw_fallbacks = os.environ.get(f"DSPY_LM_{key}_FALLBACKS")
+    fallbacks = (
+        tuple(m.strip() for m in raw_fallbacks.split(",") if m.strip())
+        if raw_fallbacks is not None
+        else base.fallbacks
+    )
     return LMSpec(
         model=os.environ.get(f"DSPY_LM_{key}", base.model),
         api_base=os.environ.get(f"DSPY_LM_{key}_API_BASE", base.api_base),
         api_key_env=os.environ.get(f"DSPY_LM_{key}_API_KEY_ENV", base.api_key_env),
         max_tokens=int(os.environ.get(f"DSPY_LM_{key}_MAX_TOKENS", base.max_tokens)),
         temperature=float(os.environ.get(f"DSPY_LM_{key}_TEMPERATURE", base.temperature)),
+        fallbacks=fallbacks,
     )
 
 
@@ -86,7 +132,7 @@ def _resolve_spec(role: str) -> LMSpec:
 def get_lm(role: str = "general") -> dspy.LM:
     """Return a cached LM for the given role.
 
-    Roles: ``"router"``, ``"math"``, ``"code"``, ``"general"``.
+    Roles: ``"router"``, ``"math"``, ``"code"``, ``"general"``, ``"judge"``.
     """
     if role not in _DEFAULT_SPECS:
         raise ValueError(f"Unknown LM role: {role!r}. Valid roles: {sorted(_DEFAULT_SPECS)}")
@@ -96,6 +142,32 @@ def get_lm(role: str = "general") -> dspy.LM:
         extra={"role": role, "model": spec.model, "api_base": spec.api_base},
     )
     return spec.build()
+
+
+def with_overrides(
+    lm: dspy.LM,
+    *,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+) -> dspy.LM:
+    """Return ``lm`` with per-request sampling overrides applied.
+
+    ``None`` means "keep the role default". With no overrides the cached LM is
+    returned as-is, so the common path allocates nothing.
+
+    Reasoning models are returned unchanged: DSPy configures them with
+    ``max_completion_tokens`` and a fixed temperature, and the provider rejects
+    a request that also carries ``max_tokens`` or another temperature.
+    """
+    if "max_completion_tokens" in lm.kwargs:
+        return lm
+    overrides = {
+        k: v
+        for k, v in (("max_tokens", max_tokens), ("temperature", temperature), ("top_p", top_p))
+        if v is not None
+    }
+    return lm.copy(**overrides) if overrides else lm
 
 
 def configure_dspy(enable_mlflow: bool | None = None) -> None:
@@ -108,7 +180,11 @@ def configure_dspy(enable_mlflow: bool | None = None) -> None:
     ``MLFLOW_TRACKING_URI`` is set; the committed receipts under ``eval/receipts/``
     are the source of truth either way.)
     """
-    dspy.configure(lm=get_lm("general"), async_max_workers=settings.MAX_CONCURRENT_REQUESTS)
+    dspy.configure(
+        lm=get_lm("general"),
+        async_max_workers=settings.MAX_CONCURRENT_REQUESTS,
+        track_usage=True,  # so responses report real token counts
+    )
 
     enable = (
         enable_mlflow if enable_mlflow is not None else bool(os.environ.get("MLFLOW_TRACKING_URI"))

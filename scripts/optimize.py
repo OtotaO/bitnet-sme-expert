@@ -27,6 +27,7 @@ import dspy
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
 from app.llm import configure_dspy, get_lm
+from tests.eval.exec import code_exec_metric
 from tests.eval.loader import load_split
 from tests.eval.test_eval import code_metric, general_metric, math_metric, to_fraction
 
@@ -42,6 +43,10 @@ DOMAINS: dict[str, dict] = {
     "math": {"program": MathProgram, "metric": math_metric},
     "code": {"program": CodeProgram, "metric": code_metric},
     "general": {"program": GeneralProgram, "metric": general_metric},
+    # Same program as `code`, but trained and scored on behavior: the generated
+    # code is *executed* against each example's assertions. Choosing this domain
+    # is the opt-in to running model-written code locally (see tests/eval/exec.py).
+    "code_exec": {"program": CodeProgram, "metric": code_exec_metric, "artifact": "code"},
 }
 
 
@@ -99,22 +104,29 @@ def main() -> int:
 
     print(f"\n=== {args.domain} / {args.optimizer} ===")
     print(f"Train size: {len(trainset)}  |  Holdout size: {len(holdout)}")
-    print(f"Default LM: {getattr(get_lm(args.domain), 'model', 'unknown')}")
+    # Compile and score under the domain's own role LM — the model the expert
+    # serves with — so the receipt names the model that actually ran.
+    role = spec.get("artifact", args.domain)
+    lm = get_lm(role)
+    print(f"LM ({role} role): {getattr(lm, 'model', 'unknown')}")
 
     baseline_program = program_cls()
-    baseline_score = _baseline(baseline_program, holdout, metric)
-    print(f"Baseline holdout score: {baseline_score:.4f}")
+    with dspy.context(lm=lm):
+        baseline_score = _baseline(baseline_program, holdout, metric)
+        print(f"Baseline holdout score: {baseline_score:.4f}")
 
-    if args.optimizer == "miprov2":
-        compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
-    else:
-        compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
+        if args.optimizer == "miprov2":
+            compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
+        else:
+            compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
 
-    optimized_score = _baseline(compiled, holdout, metric)
+        optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")
     print(f"Holdout delta: {optimized_score - baseline_score:+.4f}")
 
-    output = COMPILED_DIR / f"{args.domain}.json"
+    # `code_exec` compiles the code program, so its artifact is compiled/code.json
+    # — the file the CodeExpert loads at startup.
+    output = COMPILED_DIR / f"{spec.get('artifact', args.domain)}.json"
     compiled.save(str(output))
     print(f"Saved compiled program to {output}")
 
@@ -122,7 +134,7 @@ def main() -> int:
         "domain": args.domain,
         "optimizer": args.optimizer,
         "auto": args.auto,
-        "lm": getattr(get_lm(args.domain), "model", "unknown"),
+        "lm": getattr(lm, "model", "unknown"),
         "split": "train->holdout",
         "baseline": baseline_score,
         "optimized": optimized_score,

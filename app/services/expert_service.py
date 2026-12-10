@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -142,6 +143,27 @@ class ExpertService:
             confidence = 0.0
         return domain, confidence
 
+    async def select_expert(
+        self, question: str, domain: ExpertDomain | None = None
+    ) -> tuple[BaseExpert, ExpertDomain, float]:
+        """Pick the expert for ``question``: explicit ``domain``, else the router.
+
+        Returns ``(expert, routed_domain, routing_confidence)``. Falls back to any
+        available expert when the routed domain has none; raises ``LookupError``
+        when no expert is registered at all.
+        """
+        if domain is not None:
+            confidence = 1.0
+        else:
+            domain, confidence = await self.route(question)
+        experts = await self.get_experts_by_domain(domain)
+        if experts:
+            return experts[0], domain, confidence
+        all_experts = await self.get_all_experts()
+        if not all_experts:
+            raise LookupError("No experts available")
+        return next(iter(all_experts.values())), domain, confidence
+
     async def query_expert(
         self,
         expert_id: str,
@@ -173,6 +195,37 @@ class ExpertService:
                 "expert.query.failed",
                 extra={"request_id": get_request_id(), "expert_id": expert_id},
             )
+            raise
+
+    async def stream_expert(
+        self,
+        expert_id: str,
+        request: QueryRequest,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream ``delta`` events then one ``final`` event for ``request``.
+
+        Experts that can't stream (anything not built on ``DSPyExpert``) degrade
+        to a single delta carrying the whole answer.
+        """
+        expert = await self.get_expert(expert_id)
+        kwargs = {
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "top_p": request.top_p,
+        }
+        context = {"context": request.context or {}, **(request.context or {})}
+        try:
+            stream = getattr(expert, "stream", None)
+            if stream is None:
+                result = await expert.generate(request.question, context=context, **kwargs)
+                yield {"type": "delta", "text": result.get("response", "")}
+                yield {"type": "final", "result": result}
+            else:
+                async for event in stream(request.question, context=context, **kwargs):
+                    yield event
+            record_domain_outcome(expert.domain.value, success=True)
+        except Exception:
+            record_domain_outcome(expert.domain.value, success=False)
             raise
 
     async def collaborate(

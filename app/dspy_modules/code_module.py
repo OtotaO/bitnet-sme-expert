@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 import dspy
 
@@ -51,6 +52,32 @@ def _infer_language(request: str, default: str = "python") -> str:
         if any(hint in lowered for hint in hints):
             return lang
     return default
+
+
+_FENCE_OPEN = re.compile(r"\s*```[ \t]*[\w+#.-]*[ \t]*\n")
+
+
+def strip_code_fences(code: str) -> str:
+    """Unwrap a single Markdown code fence around ``code``, if there is one.
+
+    Models often wrap the ``code`` field in a fenced block even though the field
+    is already code. Left in place, that breaks anything that *runs* the output
+    (the execution-graded eval) and double-fences the API response.
+
+    A missing closing fence (a truncated completion) is tolerated. Text that has
+    anything after the closing fence — trailing prose, a second block — is
+    returned unchanged: guessing which part is "the" code is the caller's call.
+    """
+    opening = _FENCE_OPEN.match(code)
+    if not opening:
+        return code
+    body = code[opening.end() :]
+    close = body.find("```")
+    if close == -1:
+        return body.rstrip()
+    if body[close + 3 :].strip():
+        return code
+    return body[:close].rstrip()
 
 
 def _python_exec(code: str) -> str:
@@ -111,5 +138,9 @@ class CodeProgram(dspy.Module):
     def forward(self, request: str, language: str | None = None) -> dspy.Prediction:
         lang = language or _infer_language(request)
         if self.react is not None and lang == "python":
-            return self.react(request=request, language=lang)
-        return self.cot(request=request, language=lang)
+            prediction = self.react(request=request, language=lang)
+        else:
+            prediction = self.cot(request=request, language=lang)
+        prediction.code = strip_code_fences(str(getattr(prediction, "code", "") or ""))
+        prediction.language = lang
+        return prediction

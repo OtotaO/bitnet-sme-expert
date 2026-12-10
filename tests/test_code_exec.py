@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests.eval.exec import code_exec_metric, run_code_test
+import pytest
+
+from app.dspy_modules.code_module import strip_code_fences
+from tests.eval.exec import code_exec_metric, extract_code, isolation_level, run_code_test
 
 _FACTORIAL = "def factorial(n):\n    return 1 if n <= 1 else n * factorial(n - 1)"
 
@@ -43,34 +46,93 @@ def test_metric_uses_code_and_test_fields() -> None:
     assert code_exec_metric(SimpleNamespace(), SimpleNamespace()) == 0.0
 
 
-def test_seed_dataset_is_self_consistent() -> None:
-    # Every committed code_exec item must have a runnable test, and a correct
-    # reference solution must pass it — guards against a poisoned gold test.
-    path = Path(__file__).parent / "eval" / "datasets" / "code_exec.jsonl"
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    assert len(rows) >= 10
-    references = {
-        "factorial": "def factorial(n):\n    return 1 if n <= 1 else n * factorial(n - 1)",
-        "is_prime": "def is_prime(n):\n    return n > 1 and all(n % d for d in range(2, int(n**0.5) + 1))",
-        "fib": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a",
-        "reverse_string": "def reverse_string(s):\n    return s[::-1]",
-        "gcd": "import math\ndef gcd(a, b):\n    return math.gcd(a, b)",
-        "is_palindrome": "def is_palindrome(s):\n    return s == s[::-1]",
-        "sum_list": "def sum_list(xs):\n    return sum(xs)",
-        "count_vowels": "def count_vowels(s):\n    return sum(c in 'aeiou' for c in s)",
-        "flatten": "def flatten(nested):\n    return [x for sub in nested for x in sub]",
-        "to_snake_case": "import re\ndef to_snake_case(s):\n    return re.sub(r'(?<!^)(?=[A-Z])', '_', s).lower()",
-        "merge_sorted": "import heapq\ndef merge_sorted(a, b):\n    return list(heapq.merge(a, b))",
-        "binary_search": (
-            "def binary_search(xs, target):\n    lo, hi = 0, len(xs) - 1\n"
-            "    while lo <= hi:\n        mid = (lo + hi) // 2\n"
-            "        if xs[mid] == target:\n            return mid\n"
-            "        if xs[mid] < target:\n            lo = mid + 1\n"
-            "        else:\n            hi = mid - 1\n    return -1"
-        ),
-    }
+def test_metric_unwraps_markdown_fences() -> None:
+    # Models often fence the code field; that must not turn a correct answer
+    # into a SyntaxError.
+    example = SimpleNamespace(test="assert factorial(4) == 24")
+    fenced = SimpleNamespace(code=f"```python\n{_FACTORIAL}\n```")
+    assert code_exec_metric(example, fenced) == 1.0
+
+
+def _rows(split: str) -> list[dict]:
+    path = Path(__file__).parent / "eval" / "datasets" / f"code_exec.{split}.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("split", ["train", "holdout"])
+def test_gold_set_is_self_consistent(split: str) -> None:
+    """Every committed item's reference solution must pass its own test.
+
+    Guards against a poisoned or mistaken gold test, which would otherwise
+    silently cap the achievable score. Also rejects a vacuous test (one that
+    passes with no code at all). The references are committed and reviewed, so
+    executing them here is not running untrusted code.
+    """
+    rows = _rows(split)
+    assert len(rows) >= (50 if split == "holdout" else 20)
     for row in rows:
-        assert row["test"].strip(), row["request"]
-        fn = next((name for name in references if name + "(" in row["test"]), None)
-        assert fn is not None, f"no reference for: {row['request']}"
-        assert run_code_test(references[fn], row["test"]), f"reference failed its own test: {fn}"
+        assert row["language"] == "python"
+        assert run_code_test(row["code"], row["test"]), f"reference fails: {row['request']}"
+        assert not run_code_test("", row["test"]), f"vacuous test: {row['request']}"
+
+
+def test_train_and_holdout_do_not_overlap() -> None:
+    train = {r["request"] for r in _rows("train")}
+    holdout = {r["request"] for r in _rows("holdout")}
+    assert not train & holdout
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [
+        "import sys\nsys.exit(0)",
+        "raise SystemExit",
+        "import os\nos._exit(0)",
+        "if __name__ == '__main__':\n    import unittest\n    unittest.main()",
+    ],
+)
+def test_exiting_before_the_assertions_does_not_pass(escape: str) -> None:
+    """Exit code 0 is not proof the gold assertions ran."""
+    wrong = f"def factorial(n):\n    return -1\n\n{escape}"
+    assert not run_code_test(wrong, "assert factorial(5) == 120")
+    # ...and a solution cannot fake the completion marker by printing things.
+    assert not run_code_test("print('ok')\nraise SystemExit(0)", "assert False")
+
+
+def test_extract_code_takes_the_first_block_and_tolerates_prose() -> None:
+    assert extract_code("def f(): pass") == "def f(): pass"
+    assert extract_code("Here you go:\n```python\nx = 1\n```\nEnjoy!") == "x = 1"
+    assert extract_code("```py\na = 1\n```\nUsage:\n```py\nprint(a)\n```") == "a = 1"
+    assert extract_code("```python\nx = 1\n") == "x = 1\n"  # truncated: no closing fence
+    example = SimpleNamespace(test="assert factorial(4) == 24")
+    chatty = SimpleNamespace(code=f"Sure!\n```python\n{_FACTORIAL}\n```\nHope that helps.")
+    assert code_exec_metric(example, chatty) == 1.0
+
+
+def test_strip_code_fences() -> None:
+    assert strip_code_fences("x = 1") == "x = 1"
+    assert strip_code_fences("```python\nx = 1\n```") == "x = 1"
+    assert strip_code_fences("``` python\n    x = 1\n```\n") == "    x = 1"
+    assert strip_code_fences("```\nx = 1") == "x = 1"  # truncated
+    two = "```py\na\n```\ntext\n```py\nb\n```"
+    assert strip_code_fences(two) == two  # ambiguous: left for the caller
+
+
+def test_isolation_level_is_reported_and_enforced() -> None:
+    level = isolation_level()
+    assert level in {"namespaces", "process"}
+    probe = (
+        "import os, socket\n"
+        "def reachable():\n"
+        "    try:\n"
+        "        socket.create_connection(('1.1.1.1', 53), timeout=2).close()\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+    )
+    if level == "namespaces":
+        # Own network namespace: no route out. Own PID namespace: the parent
+        # (and its environment under /proc) is not visible.
+        assert run_code_test(probe, "assert not reachable()\nassert os.getppid() <= 1")
+    # Either way the parent's environment is not inherited.
+    assert run_code_test("import os", "assert 'HOME' not in os.environ")

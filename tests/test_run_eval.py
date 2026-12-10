@@ -72,3 +72,54 @@ def test_pin_temperature_sets_all_roles(monkeypatch: pytest.MonkeyPatch) -> None
         monkeypatch.delenv(f"DSPY_LM_{role.upper()}_TEMPERATURE", raising=False)
     run_eval._pin_temperature(0.0)
     assert all(os.environ[f"DSPY_LM_{r.upper()}_TEMPERATURE"] == "0.0" for r in run_eval._ALL_ROLES)
+
+
+def test_build_selects_dataset_per_grader() -> None:
+    _, sub_examples, _, sub_label, sub_dataset = run_eval._build("code", "substring")
+    _, exec_examples, _, exec_label, exec_dataset = run_eval._build("code", "exec")
+    assert (sub_label, sub_dataset) == ("substring", "code")
+    assert (exec_label, exec_dataset) == ("exec", "code_exec")
+    assert all(hasattr(e, "test") for e in exec_examples)
+    assert len(sub_examples) == len(exec_examples) == 50
+
+
+def _fake_evaluate(per_item_scores: list[float]):
+    """A stand-in for ``dspy.Evaluate`` that returns fixed per-item scores."""
+    from types import SimpleNamespace
+
+    class FakeEvaluate:
+        def __init__(self, devset, **_kwargs) -> None:
+            self.devset = devset
+
+        def __call__(self, _program, metric=None):
+            return SimpleNamespace(
+                results=[
+                    (ex, None, score)
+                    for ex, score in zip(self.devset, per_item_scores, strict=True)
+                ]
+            )
+
+    return FakeEvaluate
+
+
+def test_run_domain_counts_exactly_and_lists_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    scores = [1.0] * 45 + [0.0] * 5
+    monkeypatch.setattr(run_eval.dspy, "Evaluate", _fake_evaluate(scores))
+    result = run_eval.run_domain("math", threshold=0.6, num_threads=1)
+    assert result["successes"] == 45
+    assert result["score"] == 0.9
+    assert result["passed"] is True
+    assert len(result["failures"]) == 5
+    assert all(isinstance(f, str) and f for f in result["failures"])
+
+
+def test_lower_bound_gate_is_stricter_than_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 31/50 = 0.62 clears a 0.6 threshold on the point estimate, but its Wilson
+    # lower bound (~0.48) does not: exactly the case the lower gate exists for.
+    scores = [1.0] * 31 + [0.0] * 19
+    monkeypatch.setattr(run_eval.dspy, "Evaluate", _fake_evaluate(scores))
+    point = run_eval.run_domain("math", threshold=0.6, num_threads=1, gate="point")
+    lower = run_eval.run_domain("math", threshold=0.6, num_threads=1, gate="lower")
+    assert point["passed"] is True
+    assert lower["passed"] is False
+    assert lower["ci95"][0] < 0.6 <= lower["score"]

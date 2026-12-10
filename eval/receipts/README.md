@@ -1,5 +1,10 @@
 # Eval receipts
 
+> Receipts are per **grader** as well as per model. `math-miprov2.json` below was
+> produced with the sympy-equality math grader. There is no receipt yet for the
+> execution-graded code set (`--domain code_exec`) — when one is produced it is
+> committed as-is, win or loss.
+
 Committed proof artifacts from the optimizer. Each `scripts/optimize.py` run
 writes `<domain>-<optimizer>.json` here with the **held-out** baseline and
 compiled scores, the delta, the LM used, and the split sizes. The current
