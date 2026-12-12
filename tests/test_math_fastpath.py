@@ -209,6 +209,37 @@ def test_saturated_executor_stops_accepting_work(monkeypatch: pytest.MonkeyPatch
     assert _bounded(_eval_exact, "2 + 2") == "4"
 
 
+def test_evaluate_expression_is_exact() -> None:
+    """The ReAct tool must match the fast-path: no lossy ``.evalf()``."""
+    assert math_module.evaluate_expression("1/2 + 1/3") == "5/6"
+    assert math_module.evaluate_expression("sqrt(144)") == "12"
+    assert math_module.evaluate_expression("2.0") == "2"
+    assert "x" in math_module.evaluate_expression("x**2 + x")
+    guarded = next(t for t in math_module.MATH_TOOLS if t.__name__ == "evaluate_expression")
+    assert guarded("sqrt(144)") == "12"
+    assert guarded("1/2 + 1/3") == "5/6"
+
+
+def test_series_and_derivative_orders_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A high order must be refused before sympy, which cannot be killed mid-call."""
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("sympy must not run for a refused order")
+
+    monkeypatch.setattr(math_module.sympy, "series", _boom)
+    monkeypatch.setattr(math_module.sympy, "diff", _boom)
+    assert math_module.series_expansion("exp(sin(x))", order=30).startswith("[refused")
+    assert math_module.differentiate("sin(x)*exp(x)", order=50).startswith("[refused")
+    assert math_module.series_expansion("exp(x)", order="30").startswith("[refused")  # type: ignore[arg-type]
+
+
+def test_legitimate_series_and_derivative_still_run() -> None:
+    assert math_module.differentiate("x**3", order=2) == "6*x"
+    series = math_module.series_expansion("exp(x)", order=4)
+    assert "x**4/24" in series
+    assert not series.startswith("[")
+
+
 def test_question_length_is_capped_at_the_api_boundary() -> None:
     """An unauthenticated endpoint must not accept an unbounded question body."""
     for model in (QueryRequest, CollaborateRequest):

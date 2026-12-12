@@ -35,8 +35,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.endpoints.core import SSE_HEADERS
-from app.config import settings
-from app.limiter import limiter
+from app.limiter import limiter, rate_limit_string
 from app.schemas.base import ExpertDomain
 from app.schemas.request import MAX_QUESTION_LEN, QueryRequest
 from app.services.expert_service import ExpertService, get_expert_service
@@ -219,7 +218,7 @@ def _reject(body: ChatCompletionRequest, question: str | None) -> JSONResponse |
 
 
 @router.post("/chat/completions", summary="OpenAI-compatible chat completion", response_model=None)
-@limiter.limit(settings.RATE_LIMIT)
+@limiter.limit(rate_limit_string)
 async def chat_completions(
     request: Request,
     body: ChatCompletionRequest,

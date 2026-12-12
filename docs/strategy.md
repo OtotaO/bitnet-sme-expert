@@ -74,13 +74,15 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
    to 0.80 (**+0.18**) on the 50-item holdout at temp 0. **Remaining:** confirm
    stability across ≥3 seeds and extend to other domains once their metrics have
    headroom (code/general still saturate).
-3. **Close the feedback loop.** Persist `/feedback` with a `query_id`
-   correlation so the signal can feed future optimization. *Done when:*
-   feedback is stored and queryable, not just logged.
-4. **Cost-safe by construction.** Rate-limit `/query` and `/collaborate`
-   (currently only health/ops endpoints are limited); add a per-run eval cost
-   ceiling. *Done when:* the expensive endpoints enforce `RATE_LIMIT` and the
-   eval workflow can't run unbounded spend.
+3. **Close the feedback loop.** *(Persistence done.)* `POST /api/v1/feedback`
+   stores rating, text, and corrections on a `Feedback` row indexed by
+   `query_id` (and the request id). *Remaining:* nothing reads those rows into
+   a compilation set yet.
+4. **Cost-safe by construction.** *(Endpoints done.)* `/query`, `/query/stream`,
+   `/collaborate`, and `/v1/chat/completions` enforce `RATE_LIMIT` when
+   `ENABLE_RATE_LIMITING` is on (the default). *Remaining:* a per-run eval
+   spend ceiling. The eval workflow's only cap today is its 30-minute job
+   timeout.
 5. **Measured BitNet receipt.** Replace the third-party tok/s estimate with a
    `make bitnet-demo` measurement committed under `eval/receipts/`.
 6. **Documented extension path.** A reader can add a new domain expert from the
@@ -125,10 +127,13 @@ receipts (incl. a negative one); an opt-in, default-deny code-execution sandbox
 (Deno/Pyodide); production fail-closed config validation; green CI.
 
 Recently hardened: holdouts grown to 50/domain (150 total) and eval pinned to
-`temperature=0`; `/query` and `/collaborate` are now rate-limited; the math
-fast-path is exact and its sympy tools are bounded against DoS; ~690 lines of
-dead code removed; authorization moved to per-route dependencies; feedback is
-persisted; optimizer runs log to MLflow. The experts are now exposed over **MCP**
+`temperature=0`; `/query` and `/collaborate` are now rate-limited
+(`ENABLE_RATE_LIMITING` actually disables that limiter); the math fast-path and
+the `evaluate_expression` tool both return exact values, and the sympy tools
+refuse unbounded exponents plus derivative/series orders that would hang a
+worker; the inert response cache and the settings nothing read are gone;
+authorization moved to per-route dependencies; feedback is persisted; optimizer
+runs log to MLflow. The experts are now exposed over **MCP**
 (`app/mcp_server.py`) — aligning with the 2026 de-facto agent-interface standard
 the research flagged — and an execution-based code-eval harness lays the
 foundation for behavioral metrics.

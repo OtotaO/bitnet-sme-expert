@@ -62,6 +62,12 @@ _MAX_LITERAL_EXPONENT = 5_000
 # bits (~64 KiB of integer). Catches 2**500000 as well as 999999**99999.
 _MAX_POW_RESULT_BITS = 1 << 19
 
+# sympy.series(exp(sin(x))) at order 12 already takes about a second; order 30
+# does not finish within 3s, and the worker thread cannot be killed. High-order
+# derivatives grow the same way. Refuse before calling sympy.
+_MAX_DERIVATIVE_ORDER = 8
+_MAX_SERIES_ORDER = 8
+
 
 class _StuckCounter:
     """Circuit breaker for evaluations that timed out but cannot be killed.
@@ -271,6 +277,17 @@ def _reject_reason(expression: str) -> str | None:
     return _pow_is_unbounded(tree)
 
 
+def _order_refusal(order: object, cap: int, what: str) -> str | None:
+    """Refuse a tool ``order`` that would let sympy run away.
+
+    Non-integers are refused too: the signature is ``int``, and a huge string
+    or other object must not reach sympy.
+    """
+    if isinstance(order, bool) or not isinstance(order, int) or order < 1 or order > cap:
+        return f"[refused: {what} order must be an integer from 1 to {cap}]"
+    return None
+
+
 def _bounded(fn: Callable[..., str], *args: Any, **kwargs: Any) -> str:
     """Run a sympy tool behind the refusal guards described above."""
     for a in args:
@@ -316,9 +333,22 @@ def _guard(fn: Callable[..., str]) -> Callable[..., str]:
 # ---------------------------------------------------------------------------
 
 
+def _exact_text(result: Any) -> str:
+    """Render a sympy result exactly. Floats are recovered as rationals when possible."""
+    if bool(getattr(result, "is_number", False)) and bool(getattr(result, "is_Float", False)):
+        result = sympy.nsimplify(result, rational=True)
+    return str(result)
+
+
 def evaluate_expression(expression: str) -> str:
-    """Evaluate a numeric or symbolic mathematical expression. Returns the result as a string."""
-    return str(sympy.sympify(expression.replace("^", "**")).evalf())
+    """Evaluate a numeric or symbolic expression and return it in exact form.
+
+    ``1/2 + 1/3`` is ``5/6`` and ``sqrt(144)`` is ``12``. This does not call
+    ``.evalf()``, which would turn those into ``0.8333…`` and ``12.0`` and
+    break the simplest-form contract on ``SolveMathProblem``.
+    """
+    result = sympy.sympify(expression.replace("^", "**"))
+    return _exact_text(result)
 
 
 def solve_equation(equation: str, variable: str = "x") -> str:
@@ -334,6 +364,9 @@ def solve_equation(equation: str, variable: str = "x") -> str:
 
 def differentiate(expression: str, variable: str = "x", order: int = 1) -> str:
     """Compute the derivative of an expression with respect to ``variable`` to the given order."""
+    refusal = _order_refusal(order, _MAX_DERIVATIVE_ORDER, "derivative")
+    if refusal:
+        return refusal
     var = sympy.Symbol(variable)
     return str(sympy.diff(sympy.sympify(expression.replace("^", "**")), var, order))
 
@@ -356,6 +389,9 @@ def factor(expression: str) -> str:
 
 def series_expansion(expression: str, variable: str = "x", point: str = "0", order: int = 5) -> str:
     """Compute the Taylor series of an expression around ``point`` to the given ``order``."""
+    refusal = _order_refusal(order, _MAX_SERIES_ORDER, "series")
+    if refusal:
+        return refusal
     var = sympy.Symbol(variable)
     expr = sympy.sympify(expression.replace("^", "**"))
     return str(sympy.series(expr, var, sympy.sympify(point), order + 1).removeO())
@@ -393,9 +429,7 @@ def _eval_exact(candidate: str) -> str:
     result = sympy.sympify(candidate)
     if not result.is_number:
         return ""  # has free symbols — not a fast-path case
-    if result.is_Float:
-        result = sympy.nsimplify(result, rational=True)
-    return str(result)
+    return _exact_text(result)
 
 
 def _try_fast_path(question: str) -> str | None:

@@ -78,3 +78,61 @@ async def test_require_role_allows_right_role(monkeypatch: pytest.MonkeyPatch) -
     checker = auth.require_role("admin", "operator")
     claims = await checker(claims={"roles": ["operator"]})
     assert claims["roles"] == ["operator"]
+
+
+def test_production_enforces_auth_even_when_the_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ENABLE_AUTHENTICATION", False)
+    monkeypatch.setattr(type(settings), "is_production", property(lambda self: True))
+    assert auth._auth_enforced() is True
+
+
+def test_protected_routes_return_401_and_403(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auth is a route dependency: missing and wrong-role callers never reach the handler."""
+    monkeypatch.setattr(settings, "ENABLE_AUTHENTICATION", True)
+    monkeypatch.setattr("app.api.endpoints.fine_tuning._run_training_job", lambda *_a, **_k: None)
+    body = {"dataset_path": "data.jsonl"}
+
+    assert client.post("/api/v1/fine-tune", json=body).status_code == 401
+    assert client.get("/api/v1/training/jobs").status_code == 401
+    # Auth runs before the lookup, so a missing job is 401 rather than 404.
+    assert client.get("/api/v1/training/status/missing").status_code == 401
+    # A trailing slash redirects onto the same dependency; it is not a bypass.
+    assert client.post("/api/v1/fine-tune/", json=body).status_code == 401
+
+    bad = client.post(
+        "/api/v1/fine-tune", json=body, headers={"Authorization": "Bearer not-a-token"}
+    )
+    assert bad.status_code == 401
+    no_exp = _token({"role": "admin"}, exp_in=None)
+    assert (
+        client.post(
+            "/api/v1/fine-tune", json=body, headers={"Authorization": f"Bearer {no_exp}"}
+        ).status_code
+        == 401
+    )
+
+    operator = _token({"role": "operator"})
+    op_headers = {"Authorization": f"Bearer {operator}"}
+    assert client.post("/api/v1/fine-tune", json=body, headers=op_headers).status_code == 403
+    assert client.get("/api/v1/training/jobs", headers=op_headers).status_code == 200
+
+    admin = _token({"role": "admin"})
+    started = client.post(
+        "/api/v1/fine-tune", json=body, headers={"Authorization": f"Bearer {admin}"}
+    )
+    assert started.status_code == 200, started.text
+
+    # /query is intentionally unauthenticated. Turning auth on must not lock it.
+    public = client.post("/api/v1/query", json={"question": "What is 2 + 2?", "domain": "math"})
+    assert public.status_code == 200
+
+
+def test_dev_bypass_allows_fine_tune_without_a_token(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "ENABLE_AUTHENTICATION", False)
+    monkeypatch.setattr("app.api.endpoints.fine_tuning._run_training_job", lambda *_a, **_k: None)
+    resp = client.post("/api/v1/fine-tune", json={"dataset_path": "data.jsonl"})
+    assert resp.status_code == 200

@@ -92,19 +92,10 @@ class Settings(BaseSettings):
     REDOC_URL: str = "/redoc"
     OPENAPI_URL: str = "/openapi.json"
 
-    # Expert defaults
-    DEFAULT_MODEL: str = "openai/gpt-4o-mini"
-    MAX_TOKENS: int = 2048
-    TEMPERATURE: float = 0.7
-    TOP_P: float = 0.9
-
-    # Rate limiting
+    # Rate limiting. The limiter reads both on each request (app/limiter.py).
+    # Paid routes use RATE_LIMIT; ENABLE_RATE_LIMITING=false disables it.
     RATE_LIMIT: str = "100/minute"
     ENABLE_RATE_LIMITING: bool = True
-
-    # Cache
-    CACHE_TTL: int = 300
-    ENABLE_CACHING: bool = True
 
     # Database / Redis
     DATABASE_URL: str | None = None
@@ -112,7 +103,6 @@ class Settings(BaseSettings):
     REDIS_URL: str | None = None
 
     # Performance
-    REQUEST_TIMEOUT: int = 30
     MAX_CONCURRENT_REQUESTS: int = 8
 
     # Observability

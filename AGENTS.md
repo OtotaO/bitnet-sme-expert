@@ -89,7 +89,10 @@ Not yet measured (no provider key in the session that built them — do not quot
 numbers for these until a receipt exists): the `exec` code score, the `needle`
 general score, any `judge` score, any `--gate lower` run.
 
-Open (tracked in **issue #19**), in rough priority:
+The original issue #19 code checklist (rate limits, 50-item holdouts, sympy
+guards, per-route auth, persisted feedback, exact math, dead response cache and
+unread settings, exec/needle graders, MLflow, wired fallbacks) is addressed.
+Still open from that issue, in rough priority:
 - Commit a **receipt for the exec-graded code baseline**, then compile against
   it (`make optimize-code-exec`) — code finally has measurable headroom.
 - A **harder `general` gold set**: the questions are closed-book trivia and will

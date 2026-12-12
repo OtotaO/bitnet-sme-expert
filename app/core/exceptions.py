@@ -39,9 +39,6 @@ class ErrorCode(StrEnum):
     DATABASE_CONNECTION_ERROR = "DATABASE_CONNECTION_ERROR"
     DATABASE_OPERATION_ERROR = "DATABASE_OPERATION_ERROR"
 
-    # Cache errors
-    CACHE_ERROR = "CACHE_ERROR"
-
     # Fine-tuning errors
     FINE_TUNING_ERROR = "FINE_TUNING_ERROR"
     FINE_TUNING_DATA_ERROR = "FINE_TUNING_DATA_ERROR"
@@ -184,18 +181,6 @@ class DatabaseException(AppException):
         super().__init__(
             message=message,
             code=ErrorCode.DATABASE_OPERATION_ERROR,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            details={"operation": operation} if operation else {},
-        )
-
-
-class CacheException(AppException):
-    """Raised when cache operations fail."""
-
-    def __init__(self, message: str = "Cache operation failed", operation: str | None = None):
-        super().__init__(
-            message=message,
-            code=ErrorCode.CACHE_ERROR,
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             details={"operation": operation} if operation else {},
         )

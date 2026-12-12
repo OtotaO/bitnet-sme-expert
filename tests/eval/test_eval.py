@@ -49,12 +49,21 @@ def math_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) ->
     """1.0 if the predicted answer sympy-equals the gold answer."""
     import sympy
 
+    from app.dspy_modules.math_module import _reject_reason
+
+    raw = str(getattr(prediction, "answer", "")).strip()
+    normalized = raw.replace("^", "**")
+    # Model output is untrusted. The expressions the serving guard refuses
+    # (power towers, oversized input) must not be sympified here either: this
+    # runs in-process, and a hang fails the eval by timeout rather than by score.
+    if _reject_reason(normalized):
+        return 0.0
     try:
-        pred = sympy.sympify(str(getattr(prediction, "answer", "")).replace("^", "**"))
+        pred = sympy.sympify(normalized)
         gold = sympy.sympify(str(example.answer).replace("^", "**"))
         return 1.0 if sympy.simplify(pred - gold) == 0 else 0.0
     except (sympy.SympifyError, TypeError, ValueError):
-        return float(str(getattr(prediction, "answer", "")).strip() == str(example.answer).strip())
+        return float(raw == str(example.answer).strip())
 
 
 def code_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) -> float:
