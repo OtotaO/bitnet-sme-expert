@@ -26,9 +26,11 @@ def rate_limit_string() -> str:
     return settings.RATE_LIMIT
 
 
+# No default_limits. SlowAPI applies those only through SlowAPIMiddleware,
+# which this app does not mount. A limit exists only on a route that carries
+# @limiter.limit (the paid routes use rate_limit_string; /health is 60/minute).
 limiter = Limiter(
     key_func=get_remote_address,
-    default_limits=[rate_limit_string],
     enabled=settings.ENABLE_RATE_LIMITING,
 )
 

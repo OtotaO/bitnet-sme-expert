@@ -57,6 +57,13 @@ def test_rate_limit_flag_disables_the_limiter(
         assert resp.status_code == 200, resp.text
 
 
+def test_undecorated_routes_are_not_rate_limited(client: TestClient, tight_limit: None) -> None:
+    """No SlowAPI middleware, so a route without @limiter.limit is unlimited."""
+    for _ in range(3):
+        assert client.get("/metrics").status_code == 200
+        assert client.get("/api/v1/experts").status_code == 200
+
+
 def test_removed_cache_routes_are_gone(client: TestClient) -> None:
     assert client.get("/cache/stats").status_code == 404
     assert client.post("/cache/clear").status_code == 404

@@ -372,10 +372,11 @@ truth regardless of whether MLflow is configured.
 
 `POST /api/v1/query`, `/api/v1/query/stream`, `/api/v1/collaborate`, and
 `POST /v1/chat/completions` share `RATE_LIMIT` (default `100/minute`).
-`ENABLE_RATE_LIMITING=false` turns the limiter off. Other routes use that same
-default unless they set their own (`/health` is `60/minute`). Fine-tuning
-routes require a role (`admin` to start a job, `admin` or `operator` to read
-status); `/query` does not.
+`GET /health` is `60/minute`. `ENABLE_RATE_LIMITING=false` turns those limits
+off. A route with no limiter decorator — fine-tuning, `/metrics`,
+`/api/v1/experts`, and the rest — is not rate-limited. Fine-tuning routes
+require a role (`admin` to start a job, `admin` or `operator` to read status);
+`/query` does not.
 
 Interactive docs at `/docs` (Swagger) and `/redoc`.
 
