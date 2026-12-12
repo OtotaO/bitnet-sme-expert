@@ -43,6 +43,29 @@ def test_needle_in(needle: str, text: str, expected: bool) -> None:
     assert needle_in(needle, text) is expected
 
 
+def test_math_metric_equals_exact_forms_and_refuses_towers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sympy
+
+    from tests.eval.test_eval import math_metric
+
+    example = SimpleNamespace(answer="5/6")
+    assert math_metric(example, SimpleNamespace(answer="1/2 + 1/3")) == 1.0
+    assert math_metric(example, SimpleNamespace(answer="1")) == 0.0
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("sympify must not run on a refused expression")
+
+    monkeypatch.setattr(sympy, "sympify", _boom)
+    assert math_metric(example, SimpleNamespace(answer="9**9**9**9")) == 0.0
+
+
+@pytest.mark.parametrize("domain", ["math", "code", "general", "code_exec"])
+def test_holdout_has_at_least_50_items(domain: str) -> None:
+    from tests.eval.loader import load_split
+
+    assert len(load_split(domain, "holdout")) >= 50
+
+
 def test_general_metric_accepts_any_needle() -> None:
     example = SimpleNamespace(must_contain=["4", "four"])
     assert general_metric(example, SimpleNamespace(answer="There are four.")) == 1.0

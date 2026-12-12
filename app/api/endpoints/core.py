@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db_session
-from app.limiter import limiter
+from app.limiter import limiter, rate_limit_string
 from app.models.feedback import Feedback
 from app.observability import get_request_id
 from app.schemas.base import BaseResponse, ExpertDomain
@@ -92,7 +92,7 @@ async def list_experts(
     summary="Query an expert",
     tags=["Query"],
 )
-@limiter.limit(settings.RATE_LIMIT)
+@limiter.limit(rate_limit_string)
 async def query_expert(
     request: Request,
     body: QueryRequest,
@@ -147,7 +147,7 @@ async def query_expert(
     response_class=StreamingResponse,
     responses={200: {"content": {"text/event-stream": {}}}},
 )
-@limiter.limit(settings.RATE_LIMIT)
+@limiter.limit(rate_limit_string)
 async def query_expert_stream(
     request: Request,
     body: QueryRequest,
@@ -222,7 +222,7 @@ async def query_expert_stream(
     summary="Collaborate with multiple experts",
     tags=["Collaboration"],
 )
-@limiter.limit(settings.RATE_LIMIT)
+@limiter.limit(rate_limit_string)
 async def collaborate(
     request: Request,
     body: CollaborateRequest,

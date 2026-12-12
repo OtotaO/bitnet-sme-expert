@@ -128,7 +128,7 @@ class ListExpertsResponse(BaseResponse[list[ExpertInfo]]):
 
 
 # ---------------------------------------------------------------------------
-# Ops endpoints — health, readiness, cache
+# Ops endpoints — health, readiness
 # ---------------------------------------------------------------------------
 
 
@@ -166,19 +166,3 @@ class ReadinessResponse(BaseModel):
     status: Literal["ok", "degraded"]
     timestamp: datetime = Field(default_factory=_now)
     checks: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-
-class CacheClearResponse(BaseModel):
-    """Payload returned by ``POST /cache/clear``."""
-
-    status: Literal["ok"] = "ok"
-    timestamp: datetime = Field(default_factory=_now)
-
-
-class CacheStatsResponse(BaseModel):
-    """Payload returned by ``GET /cache/stats``."""
-
-    total_entries: int = Field(ge=0)
-    expired_entries: int = Field(ge=0)
-    max_size: int = Field(ge=0)
-    ttl_seconds: int = Field(ge=0)

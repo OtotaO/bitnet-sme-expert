@@ -6,6 +6,26 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `evaluate_expression` (the ReAct math tool) called `.evalf()`, so `1/2 + 1/3`
+  and `sqrt(144)` came back as floats. It now returns exact values (`5/6`,
+  `12`), matching the fast-path and the simplest-form signature.
+- `ENABLE_RATE_LIMITING` was unread, so setting it `false` did not disable the
+  limiter. The flag is applied on each request. Paid routes still use
+  `RATE_LIMIT` when the flag is on.
+- Derivative and series orders above 8 are refused before sympy runs. A series
+  order of 30 on `exp(sin(x))` does not finish, and that worker thread cannot
+  be killed. The math grader refuses the same unbounded expressions the serving
+  guard does, instead of `sympify`-ing them.
+
+### Removed
+- The inert response cache (`app/utils/cache.py`, `POST /cache/clear`,
+  `GET /cache/stats`) and settings nothing read: `DEFAULT_MODEL`, `MAX_TOKENS`,
+  `TEMPERATURE`, `TOP_P`, `CACHE_TTL`, `ENABLE_CACHING`, `REQUEST_TIMEOUT`.
+  Per-request sampling and per-role `DSPY_LM_*` overrides are unchanged.
+  **Breaking:** `/cache/clear` and `/cache/stats` are gone. They did not cache
+  responses.
+
 ## [3.1.0] — 2026-12-09
 
 ### Fixed

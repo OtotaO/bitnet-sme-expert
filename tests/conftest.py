@@ -16,8 +16,9 @@ import pytest
 # Make sure config is loaded against a known-safe env before app modules import.
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+# The limiter reads this flag on each request. Tests opt out so a tight
+# RATE_LIMIT in the environment cannot flake the suite.
 os.environ.setdefault("ENABLE_RATE_LIMITING", "false")
-os.environ.setdefault("ENABLE_CACHING", "false")
 
 
 @pytest.fixture

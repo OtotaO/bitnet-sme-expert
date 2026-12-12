@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -24,19 +24,16 @@ from slowapi.errors import RateLimitExceeded
 from app.api.endpoints import api_router
 from app.api.endpoints.openai_compat import openai_error
 from app.api.endpoints.openai_compat import router as openai_router
-from app.auth import require_role
 from app.bootstrap import register_experts
 from app.config import settings
 from app.core.exceptions import validation_exception_handler
 from app.database import Base, engine, init_db
-from app.limiter import limiter
+from app.limiter import limiter, rate_limit_switch
 from app.llm import configure_dspy
 from app.middleware import LoggingMiddleware, setup_cors, setup_error_handling
 from app.models import feedback as _feedback_model  # noqa: F401 — register table for create_all
 from app.observability import configure_logging
 from app.schemas.response import (
-    CacheClearResponse,
-    CacheStatsResponse,
     HealthCheckResponse,
     LivenessResponse,
     ReadinessResponse,
@@ -135,6 +132,9 @@ app.add_exception_handler(RequestValidationError, _invalid_request)
 # Authorization is enforced per-route via Depends(require_role(...)), not here —
 # see app/auth.py. (No AuthzMiddleware: path-prefix matching is bypass-prone.)
 app.middleware("http")(LoggingMiddleware())
+# Registered last so it runs first: the flag is applied before the route's
+# limiter dependency reads ``limiter.enabled``.
+app.middleware("http")(rate_limit_switch)
 
 app.include_router(api_router, prefix=settings.API_PREFIX)
 # OpenAI-compatible surface at the conventional /v1 root (base_url=http://host/v1).
@@ -219,26 +219,6 @@ async def readiness() -> JSONResponse:
 @app.get("/metrics", include_in_schema=False)
 async def metrics() -> PlainTextResponse:
     return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
-
-
-@app.post(
-    "/cache/clear",
-    response_model=CacheClearResponse,
-    dependencies=[Depends(require_role("admin"))],
-)
-@limiter.limit("5/minute")
-async def cache_clear(request: Request) -> CacheClearResponse:
-    from app.utils.cache import cache
-
-    cache.clear()
-    return CacheClearResponse()
-
-
-@app.get("/cache/stats", response_model=CacheStatsResponse)
-async def cache_stats() -> CacheStatsResponse:
-    from app.utils.cache import cache
-
-    return CacheStatsResponse(**cache.stats())
 
 
 if __name__ == "__main__":

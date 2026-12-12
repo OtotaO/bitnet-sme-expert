@@ -138,8 +138,6 @@ def test_typed_ops_response_models_construct() -> None:
     """The new ops-endpoint response models should construct without args
     where they have defaults, and round-trip a JSON dump cleanly."""
     from app.schemas.response import (
-        CacheClearResponse,
-        CacheStatsResponse,
         HealthCheckResponse,
         LivenessResponse,
         ReadinessResponse,
@@ -150,7 +148,3 @@ def test_typed_ops_response_models_construct() -> None:
     HealthCheckResponse(version="1.0").model_dump_json()
     LivenessResponse(service="x").model_dump_json()
     ReadinessResponse(status="ok").model_dump_json()
-    CacheClearResponse().model_dump_json()
-    CacheStatsResponse(
-        total_entries=0, expired_entries=0, max_size=1000, ttl_seconds=300
-    ).model_dump_json()
