@@ -13,12 +13,13 @@ The "models" are the experts::
 
 Scope, stated plainly: this implements text chat completions (streaming and
 non-streaming) and token usage. Tool calls, ``n > 1``, logprobs and multimodal
-parts are not implemented. The experts are single-question programs, so a
+parts are not implemented (``n > 1`` is an error, not silently one choice). The experts are single-question programs, so a
 multi-turn ``messages`` array is folded into one prompt (system text and prior
 turns are prepended as context to the final user message); it is not a native
 chat loop.
 
-Same access posture as ``/api/v1/query``: rate-limited, no role required.
+Same access posture as ``/api/v1/query``: rate-limited, and public unless
+``REQUIRE_AUTH_FOR_QUERIES`` is on (then the API key is a JWT).
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.endpoints.core import SSE_HEADERS
+from app.auth import require_query_access
 from app.limiter import limiter, rate_limit_string
 from app.schemas.base import ExpertDomain
 from app.schemas.request import MAX_QUESTION_LEN, QueryRequest
@@ -91,6 +93,7 @@ class ChatCompletionRequest(BaseModel):
     max_completion_tokens: int | None = Field(None, ge=1)
     temperature: float | None = Field(None, ge=0.0, le=2.0)
     top_p: float | None = Field(None, ge=0.0, le=1.0)
+    n: int | None = Field(None, ge=1, le=1)
 
 
 def openai_error(
@@ -217,7 +220,12 @@ def _reject(body: ChatCompletionRequest, question: str | None) -> JSONResponse |
     return None
 
 
-@router.post("/chat/completions", summary="OpenAI-compatible chat completion", response_model=None)
+@router.post(
+    "/chat/completions",
+    dependencies=[Depends(require_query_access)],
+    summary="OpenAI-compatible chat completion",
+    response_model=None,
+)
 @limiter.limit(rate_limit_string)
 async def chat_completions(
     request: Request,

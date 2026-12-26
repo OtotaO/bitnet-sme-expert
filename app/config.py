@@ -2,19 +2,30 @@
 
 Provider-key validation is intentionally minimal here: DSPy / LiteLLM handle
 provider auth at request time, and missing keys surface as 4xx errors from the
-provider rather than as startup failures. Production still requires explicit
-``ALLOWED_ORIGINS`` and non-default secret keys.
+provider rather than as startup failures. What *is* validated fails closed: an
+unknown ``ENVIRONMENT``, an unparseable ``RATE_LIMIT``, a weak JWT secret while
+auth is enforced, or a production deployment without an explicit
+``ALLOWED_ORIGINS`` stops startup instead of quietly running with less protection.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any, Literal
 
+from dotenv import load_dotenv
+from limits import parse_many
 from pydantic import Field, computed_field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# Provider keys and the DSPY_LM_* / RAG_* / CODE_SANDBOX_* variables are read from
+# the process environment, not from ``Settings``. Loading .env here covers every
+# entry point (server, CLI, MCP server, scripts) before anything reads them.
+load_dotenv(".env")
 
 
 class Environment(StrEnum):
@@ -33,13 +44,18 @@ class LogLevel(StrEnum):
 
 
 class LogFormat(StrEnum):
-    SIMPLE = "simple"
     JSON = "json"
-    DETAILED = "detailed"
+    TEXT = "text"
 
 
-_DEFAULT_SECRET_KEY = "change-this-to-a-secure-random-string-in-production"
+# Comma-separated in the environment (``GET,POST``); a JSON array works too.
+# NoDecode stops pydantic-settings from insisting on JSON before we see the value.
+CsvList = Annotated[list[str], NoDecode]
+
 _DEFAULT_JWT_SECRET_KEY = "jwt-secret-change-in-production"
+_MIN_JWT_SECRET_LENGTH = 32
+# Matches the values shipped in the env templates and similar stand-ins.
+_PLACEHOLDER_SECRET = re.compile(r"change[-_ ]?(this|me|in)|replace[-_ ]?(with|me)", re.IGNORECASE)
 
 
 class Settings(BaseSettings):
@@ -61,7 +77,6 @@ class Settings(BaseSettings):
 
     # Environment
     ENVIRONMENT: Environment = Environment.DEVELOPMENT
-    DEBUG: bool = False
 
     # Server
     API_HOST: str = Field(default="0.0.0.0", alias="HOST")
@@ -70,22 +85,24 @@ class Settings(BaseSettings):
     API_RELOAD: bool = Field(default=True, alias="RELOAD")
 
     # Security
-    SECRET_KEY: str = _DEFAULT_SECRET_KEY
     JWT_SECRET_KEY: str = _DEFAULT_JWT_SECRET_KEY
-    JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+    JWT_ALGORITHM: Literal[
+        "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA"
+    ] = "HS256"
     ENABLE_AUTHENTICATION: bool = False
+    # The routes that spend provider tokens are public by default (rate-limited
+    # only). Turn this on to require a valid bearer token, of any role, on them.
+    REQUIRE_AUTH_FOR_QUERIES: bool = False
 
     # CORS
-    ALLOWED_ORIGINS: list[str] = Field(default_factory=list)
+    ALLOWED_ORIGINS: CsvList = Field(default_factory=list)
     ALLOW_CREDENTIALS: bool = False
-    ALLOWED_METHODS: list[str] = Field(default_factory=lambda: ["GET", "POST", "OPTIONS"])
-    ALLOWED_HEADERS: list[str] = Field(default_factory=lambda: ["Authorization", "Content-Type"])
+    ALLOWED_METHODS: CsvList = Field(default_factory=lambda: ["GET", "POST", "OPTIONS"])
+    ALLOWED_HEADERS: CsvList = Field(default_factory=lambda: ["Authorization", "Content-Type"])
 
     # Logging
     LOG_LEVEL: LogLevel = LogLevel.INFO
     LOG_FORMAT: LogFormat = LogFormat.JSON
-    ENABLE_STRUCTURED_LOGGING: bool = True
 
     # OpenAPI
     DOCS_URL: str = "/docs"
@@ -98,20 +115,12 @@ class Settings(BaseSettings):
     ENABLE_RATE_LIMITING: bool = True
 
     # Database / Redis
-    DATABASE_URL: str | None = None
-    DATABASE_ECHO: bool = False
+    DATABASE_URL: str = "sqlite:///./dspy_sme.db"
+    # Shared storage for the rate limiter. Without it each worker counts alone.
     REDIS_URL: str | None = None
 
     # Performance
     MAX_CONCURRENT_REQUESTS: int = 8
-
-    # Observability
-    ENABLE_METRICS: bool = True
-    METRICS_PORT: int = 9090
-    ENABLE_TRACING: bool = False
-    SLO_ERROR_RATE_THRESHOLD: float = 0.01
-    SLO_P95_LATENCY_MS_THRESHOLD: int = 750
-    SLO_ALERT_WINDOW_MINUTES: int = 5
 
     # MLflow (opt-in)
     MLFLOW_TRACKING_URI: str | None = None
@@ -119,65 +128,59 @@ class Settings(BaseSettings):
 
     @field_validator("ALLOWED_ORIGINS", "ALLOWED_METHODS", "ALLOWED_HEADERS", mode="before")
     @classmethod
-    def _split_csv(cls, v: Any) -> list[str]:
-        if isinstance(v, str):
-            return [item.strip() for item in v.split(",") if item.strip()]
-        if isinstance(v, list):
+    def _split_csv(cls, v: Any) -> Any:
+        if not isinstance(v, str):
             return v
-        return []
+        if v.lstrip().startswith("["):
+            return json.loads(v)
+        return [item.strip() for item in v.split(",") if item.strip()]
 
-    @field_validator("ENVIRONMENT", mode="before")
+    @field_validator("ENVIRONMENT", "LOG_FORMAT", mode="before")
     @classmethod
-    def _coerce_env(cls, v: Any) -> Environment:
-        if isinstance(v, str):
-            try:
-                return Environment(v.lower())
-            except ValueError:
-                return Environment.DEVELOPMENT
-        return v or Environment.DEVELOPMENT
+    def _lowercase(cls, v: Any) -> Any:
+        # No fallback for unknown values: "prod" silently meaning "development"
+        # would switch authentication off.
+        return v.strip().lower() if isinstance(v, str) else v
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
-    def _db_default(cls, v: Any) -> str:
-        if isinstance(v, str) and v:
-            return v
-        return "sqlite:///./dspy_sme.db"
+    def _db_default(cls, v: Any) -> Any:
+        return v or cls.model_fields["DATABASE_URL"].default
+
+    @field_validator("RATE_LIMIT")
+    @classmethod
+    def _parseable_rate_limit(cls, v: str) -> str:
+        # SlowAPI only logs a limit it cannot parse, and then does not limit.
+        parse_many(v)
+        return v
 
     @model_validator(mode="after")
-    def _validate_production(self) -> Settings:
-        if not self.is_production:
-            return self
-        if self.SECRET_KEY == _DEFAULT_SECRET_KEY:
-            raise ValueError("SECRET_KEY must be changed from the default in production")
-        if self.JWT_SECRET_KEY == _DEFAULT_JWT_SECRET_KEY:
-            raise ValueError("JWT_SECRET_KEY must be changed from the default in production")
-        if not self.ALLOWED_ORIGINS or "*" in self.ALLOWED_ORIGINS:
+    def _validate_security(self) -> Settings:
+        if self.is_production and (not self.ALLOWED_ORIGINS or "*" in self.ALLOWED_ORIGINS):
             raise ValueError("ALLOWED_ORIGINS must be an explicit allowlist (no '*') in production")
+        if self.auth_enforced or self.REQUIRE_AUTH_FOR_QUERIES:
+            secret = self.JWT_SECRET_KEY
+            if len(secret) < _MIN_JWT_SECRET_LENGTH or _PLACEHOLDER_SECRET.search(secret):
+                raise ValueError(
+                    "JWT_SECRET_KEY must be a real secret of at least "
+                    f"{_MIN_JWT_SECRET_LENGTH} characters when authentication is enforced "
+                    "(generate one with: openssl rand -hex 32)"
+                )
         return self
 
-    @computed_field  # type: ignore[misc]
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == Environment.PRODUCTION
 
-    @computed_field  # type: ignore[misc]
     @property
-    def is_development(self) -> bool:
-        return self.ENVIRONMENT == Environment.DEVELOPMENT
-
-    @computed_field  # type: ignore[misc]
-    @property
-    def is_testing(self) -> bool:
-        return self.ENVIRONMENT == Environment.TESTING
-
-    @computed_field  # type: ignore[misc]
-    @property
-    def api_info(self) -> dict[str, Any]:
-        return {
-            "title": self.APP_NAME,
-            "description": self.DESCRIPTION,
-            "version": self.API_VERSION,
-        }
+    def auth_enforced(self) -> bool:
+        """Role checks apply when enabled, and always outside development and testing."""
+        return (
+            self.ENABLE_AUTHENTICATION
+            or self.is_production
+            or self.ENVIRONMENT == Environment.STAGING
+        )
 
 
 settings = Settings()

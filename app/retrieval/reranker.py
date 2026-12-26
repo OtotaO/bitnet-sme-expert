@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .base import Document
 
@@ -29,9 +29,9 @@ class BGEReranker:
     def __init__(self, model_name: str = DEFAULT_RERANKER, device: str | None = None) -> None:
         self.model_name = model_name
         self.device = device
-        self._model: object | None = None
+        self._model: Any = None
 
-    def _ensure_model(self) -> object:
+    def _ensure_model(self) -> Any:
         if self._model is None:
             from FlagEmbedding import FlagReranker
 
@@ -44,7 +44,7 @@ class BGEReranker:
             return []
         model = self._ensure_model()
         pairs = [[query, d.text] for d in docs]
-        scores = model.compute_score(pairs)  # type: ignore[attr-defined]
+        scores = model.compute_score(pairs)
         # FlagReranker returns float for a single pair, list[float] for many.
         if isinstance(scores, float):
             scores = [scores]

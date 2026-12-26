@@ -17,10 +17,13 @@ Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
 
 from __future__ import annotations
 
+from typing import Any
+
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.schemas.base import ExpertDomain
+from app.schemas.request import MAX_QUESTION_LEN
 from app.services.expert_service import ExpertService
 
 mcp = FastMCP("dspy-sme-expert")
@@ -54,6 +57,9 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
     if domain is not None and domain not in _DOMAINS:
         return f"Unknown domain {domain!r}. Valid: {', '.join(_DOMAINS)} (or omit to auto-route)."
 
+    if not question.strip() or len(question) > MAX_QUESTION_LEN:
+        return f"The question must be 1 to {MAX_QUESTION_LEN} characters long."
+
     service = await _get_service()
     try:
         expert, _domain, _confidence = await service.select_expert(
@@ -67,7 +73,7 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
 
 
 @mcp.tool()
-async def list_experts() -> list[dict]:
+async def list_experts() -> list[dict[str, Any]]:
     """List the registered domain experts and the model each is backed by."""
     service = await _get_service()
     return await service.list_experts()

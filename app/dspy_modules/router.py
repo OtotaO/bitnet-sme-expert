@@ -1,8 +1,7 @@
 """RouterProgram — replaces the hardcoded keyword routing in core.py.
 
-A ``dspy.ChainOfThought`` over ``RouteQuestion``. Trivially small and trivially
-optimizable: with a 30-example gold set, MIPROv2 routinely lifts F1 from the
-keyword baseline by 10-15 points.
+A ``dspy.ChainOfThought`` over ``RouteQuestion``. There is no gold set for routing
+yet, so its accuracy has not been measured and it is not compiled.
 """
 
 from __future__ import annotations

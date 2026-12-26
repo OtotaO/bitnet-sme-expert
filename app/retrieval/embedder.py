@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +36,10 @@ class BGEM3Embedder:
     def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None) -> None:
         self.model_name = model_name
         self.device = device
-        self._model: object | None = None
+        self._model: Any = None
         self._dim = DEFAULT_DIM
 
-    def _ensure_model(self) -> object:
+    def _ensure_model(self) -> Any:
         if self._model is None:
             from FlagEmbedding import BGEM3FlagModel
 
@@ -51,7 +51,7 @@ class BGEM3Embedder:
         model = self._ensure_model()
         out = model.encode(
             list(texts), return_dense=True, return_sparse=False, return_colbert_vecs=False
-        )  # type: ignore[attr-defined]
+        )
         return [list(map(float, v)) for v in out["dense_vecs"]]
 
     @property

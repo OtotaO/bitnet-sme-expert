@@ -46,24 +46,19 @@ def to_fraction(raw_score: float) -> float:
 
 
 def math_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) -> float:
-    """1.0 if the predicted answer sympy-equals the gold answer."""
-    import sympy
+    """1.0 if the predicted answer sympy-equals the gold answer.
 
-    from app.dspy_modules.math_module import _reject_reason
+    Model output is untrusted, and ``sympify`` is ``eval``, so the comparison runs
+    through the serving path: the allowlisted parser, in a killable worker.
+    """
+    from app.dspy_modules.math_worker import pool
 
     raw = str(getattr(prediction, "answer", "")).strip()
-    normalized = raw.replace("^", "**")
-    # Model output is untrusted. The expressions the serving guard refuses
-    # (power towers, oversized input) must not be sympified here either: this
-    # runs in-process, and a hang fails the eval by timeout rather than by score.
-    if _reject_reason(normalized):
-        return 0.0
-    try:
-        pred = sympy.sympify(normalized)
-        gold = sympy.sympify(str(example.answer).replace("^", "**"))
-        return 1.0 if sympy.simplify(pred - gold) == 0 else 0.0
-    except (sympy.SympifyError, TypeError, ValueError):
-        return float(raw == str(example.answer).strip())
+    gold = str(example.answer).strip()
+    reply = pool.run("equivalent", left=raw, right=gold)
+    if "error" in reply:  # not an expression: compare as text
+        return float(raw == gold)
+    return float(reply.get("ok") == "true")
 
 
 def code_metric(example: dspy.Example, prediction: dspy.Prediction, *_, **__) -> float:

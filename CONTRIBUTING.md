@@ -23,8 +23,8 @@ make format         # auto-fix + format
 make check          # lint + test
 ```
 
-All of `lint`, `test`, `build-container`, `security`, and `eval` run in CI and
-are required to merge.
+All of `lint`, `test`, `build-container`, `security`, and `eval` run in CI. Keep
+them green (`eval` skips when the repository has no `OPENAI_API_KEY`).
 
 ## Changing model behavior → re-run the eval
 
@@ -41,7 +41,7 @@ uv run python scripts/run_eval.py --domain all --lm openai/gpt-4o-mini --code-me
 
 The eval is scored on the **holdout** split (`tests/eval/datasets/*.holdout.jsonl`);
 the optimizer only ever trains on `*.train.jsonl`. This split is committed on
-purpose so results are reproducible — don't shuffle it at runtime.
+purpose so runs are comparable — don't shuffle it at runtime.
 
 ## Optimizing a program → commit the receipt
 

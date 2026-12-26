@@ -82,7 +82,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync deps
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: Skip notice (no OpenAI key)
         if: env.HAS_OPENAI_KEY != 'true'
@@ -196,8 +196,12 @@ jobs:
           echo "::error::One or more domains scored below threshold."
           exit 1
 
-      - name: Fail on setup error
-        if: steps.eval.outputs.exit_code == '2'
+      # Anything else that is not success: setup error (2), but also a crash or an
+      # OOM kill (137), which must not read as a pass.
+      - name: Fail on error
+        if: env.HAS_OPENAI_KEY == 'true' && steps.eval.outputs.exit_code != '0' && steps.eval.outputs.exit_code != '1'
         run: |
-          echo "::error::Eval setup failed (bad domain, missing dataset, or LM error)."
-          exit 2
+          echo "::error::Eval did not complete (exit code '$EXIT_CODE')."
+          exit 1
+        env:
+          EXIT_CODE: ${{ steps.eval.outputs.exit_code }}

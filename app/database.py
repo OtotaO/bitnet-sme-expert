@@ -1,21 +1,53 @@
-"""SQLAlchemy 2.0-style database setup."""
+"""SQLAlchemy 2.0-style database setup (synchronous engine)."""
 
 from __future__ import annotations
 
-import os
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./dspy_sme.db")
+from .config import settings
 
-_engine_kwargs: dict = {}
-if DATABASE_URL.startswith("sqlite"):
-    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+logger = logging.getLogger(__name__)
 
-engine = create_engine(DATABASE_URL, **_engine_kwargs)
+
+def sync_url(raw: str) -> URL:
+    """Parse ``raw``, mapping any driver onto the sync one this app ships.
+
+    ``postgresql+asyncpg://`` (what earlier templates used) fails at connect time
+    on a sync engine, and a bare ``postgresql://`` means psycopg2, which is not a
+    dependency. Both become psycopg 3, installed by the ``[postgres]`` extra.
+    """
+    if raw.startswith("postgres://"):  # Heroku-style alias SQLAlchemy rejects
+        raw = "postgresql://" + raw.removeprefix("postgres://")
+    url = make_url(raw)
+    backend = url.get_backend_name()
+    if backend == "postgresql":
+        return url.set(drivername="postgresql+psycopg")
+    if backend == "sqlite":
+        return url.set(drivername="sqlite")
+    return url
+
+
+def engine_options(url: URL) -> dict[str, Any]:
+    if url.get_backend_name() != "sqlite":
+        return {"pool_pre_ping": True}
+    options: dict[str, Any] = {"connect_args": {"check_same_thread": False}}
+    if url.database in (None, "", ":memory:"):
+        # Otherwise every thread gets its own empty in-memory database.
+        options["poolclass"] = StaticPool
+    return options
+
+
+_url = sync_url(settings.DATABASE_URL)
+engine = create_engine(_url, **engine_options(_url))
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 
@@ -25,7 +57,15 @@ class Base(DeclarativeBase):
 
 def init_db() -> None:
     """Bootstrap tables via create_all (no migration tool is wired in yet)."""
-    Base.metadata.create_all(bind=engine)
+    from .models import feedback as _feedback  # noqa: F401 - registers the table
+
+    try:
+        Base.metadata.create_all(bind=engine)
+    except DBAPIError:
+        # Several workers starting together can race between "does the table
+        # exist" and "create it". On the second look it does.
+        logger.info("database.init.retry")
+        Base.metadata.create_all(bind=engine)
 
 
 @contextmanager

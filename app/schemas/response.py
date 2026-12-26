@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -36,7 +35,15 @@ class ExpertResponse(BaseModel):
     expert_name: str = Field(..., description="Human-readable name of the expert")
     domain: ExpertDomain = Field(..., description="Domain of expertise")
     response: str = Field(..., description="The expert's response")
-    confidence: float = Field(..., ge=0.0, le=1.0, description="Confidence score (0.0 to 1.0)")
+    confidence: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "The expert's self-rated confidence, or the routing confidence for "
+            "experts that do not rate themselves. Not calibrated."
+        ),
+    )
     model: str = Field(..., description="Model used to generate the response")
     tokens_used: int = Field(..., ge=0, description="Number of tokens used")
     processing_time: float = Field(..., ge=0.0, description="Processing time in seconds")
@@ -60,49 +67,6 @@ class CollaborateResponse(BaseResponse[dict[str, ExpertResponse]]):
     session_id: str | None = None
     data: dict[str, ExpertResponse] = Field(..., description="Mapping of expert ids to responses")
     summary: str | None = None
-
-
-class TrainingStatus(StrEnum):
-    """Status of a training job."""
-
-    PENDING = "pending"
-    PREPROCESSING = "preprocessing"
-    TRAINING = "training"
-    EVALUATING = "evaluating"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class TrainingMetrics(BaseModel):
-    """Metrics from model training."""
-
-    epoch: int
-    loss: float
-    learning_rate: float
-    step: int
-    samples_per_second: float | None = None
-    epoch_time: float | None = None
-    eval_loss: float | None = None
-    eval_accuracy: float | None = None
-    eval_f1: float | None = None
-    eval_precision: float | None = None
-    eval_recall: float | None = None
-
-
-class TrainingJobResponse(BaseResponse[dict[str, Any]]):
-    """Response model for a training job."""
-
-    job_id: str
-    name: str
-    status: TrainingStatus
-    progress: float = Field(0.0, ge=0.0, le=1.0)
-    created_at: datetime
-    started_at: datetime | None = None
-    completed_at: datetime | None = None
-    metrics: TrainingMetrics | None = None
-    model_path: str | None = None
-    data: dict[str, Any] = Field(default_factory=dict)
 
 
 class ExpertInfo(BaseModel):

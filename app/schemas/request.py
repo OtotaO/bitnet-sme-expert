@@ -1,6 +1,7 @@
-from typing import Any
+import json
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from .base import ExpertDomain
 
@@ -8,6 +9,17 @@ from .base import ExpertDomain
 # unbounded `question` is free memory amplification for any caller. 4 000
 # characters is well past any real question and keeps the body small.
 MAX_QUESTION_LEN = 4_000
+MAX_JSON_CHARS = 16_000
+
+
+def _bounded_json(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is not None and len(json.dumps(value, default=str)) > MAX_JSON_CHARS:
+        raise ValueError(f"must serialize to at most {MAX_JSON_CHARS} characters")
+    return value
+
+
+# A free-form object from an unauthenticated caller, capped for the same reason.
+BoundedJson = Annotated[dict[str, Any] | None, AfterValidator(_bounded_json)]
 
 
 class QueryRequest(BaseModel):
@@ -31,9 +43,7 @@ class QueryRequest(BaseModel):
     top_p: float | None = Field(
         None, ge=0.0, le=1.0, description="Nucleus sampling parameter (omit for the default)"
     )
-    context: dict[str, Any] | None = Field(
-        None, description="Additional context for the expert to consider"
-    )
+    context: BoundedJson = Field(None, description="Additional context for the expert to consider")
 
 
 class CollaborateRequest(BaseModel):
@@ -58,47 +68,15 @@ class CollaborateRequest(BaseModel):
     top_p: float | None = Field(
         None, ge=0.0, le=1.0, description="Nucleus sampling parameter (omit for the default)"
     )
-    context: dict[str, Any] | None = Field(
-        None, description="Additional context for the experts to consider"
-    )
-
-
-class TrainingRequest(BaseModel):
-    """Request model for training a custom expert."""
-
-    name: str = Field(..., description="Name of the expert")
-    description: str = Field(..., description="Description of the expert's capabilities")
-    domain: ExpertDomain = Field(..., description="Domain of expertise")
-    base_model: str = Field(..., description="Base model to fine-tune")
-    training_data: list[dict[str, str]] = Field(
-        ..., description="List of training examples with 'input' and 'output' fields"
-    )
-    epochs: int = Field(3, ge=1, le=10, description="Number of training epochs")
-    learning_rate: float = Field(5e-5, ge=1e-6, le=1e-3, description="Learning rate")
-    batch_size: int = Field(8, ge=1, le=32, description="Batch size")
-    max_length: int = Field(512, ge=128, le=4096, description="Maximum sequence length")
-    use_quantization: bool = Field(True, description="Whether to use 1-bit quantization")
-    parameters: dict[str, Any] | None = Field(None, description="Additional training parameters")
+    context: BoundedJson = Field(None, description="Additional context for the experts to consider")
 
 
 class FeedbackRequest(BaseModel):
     """Request model for providing feedback on expert responses."""
 
-    query_id: str = Field(..., description="ID of the query being rated")
+    query_id: str = Field(
+        ..., min_length=1, max_length=64, description="ID of the query being rated"
+    )
     rating: int = Field(..., ge=1, le=5, description="Rating from 1 to 5")
-    feedback: str | None = Field(None, description="Detailed feedback")
-    corrections: dict[str, Any] | None = Field(
-        None, description="Corrections to the expert's response"
-    )
-
-
-class SearchRequest(BaseModel):
-    """Request model for searching across experts."""
-
-    query: str = Field(..., description="Search query")
-    domains: list[ExpertDomain] | None = Field(
-        None, description="Expert domains to search within (all domains if not specified)"
-    )
-    limit: int = Field(10, ge=1, le=100, description="Maximum number of results to return")
-    threshold: float = Field(0.5, ge=0.0, le=1.0, description="Minimum confidence threshold")
-    include_sources: bool = Field(True, description="Whether to include source information")
+    feedback: str | None = Field(None, max_length=4_000, description="Detailed feedback")
+    corrections: BoundedJson = Field(None, description="Corrections to the expert's response")

@@ -39,14 +39,6 @@ class ExpertConfig(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class ExpertContext(BaseModel):
-    """Optional context carried through a request."""
-
-    session_id: str | None = None
-    user_id: str | None = None
-    context: dict[str, Any] = Field(default_factory=dict)
-
-
 class BaseExpert(ABC):
     """Abstract base. Concrete subclasses live in ``app/experts/``."""
 

@@ -129,6 +129,27 @@ def test_protected_routes_return_401_and_403(client, monkeypatch: pytest.MonkeyP
     assert public.status_code == 200
 
 
+def test_queries_can_require_a_token(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQUIRE_AUTH_FOR_QUERIES covers every route that spends provider tokens."""
+    monkeypatch.setattr(settings, "REQUIRE_AUTH_FOR_QUERIES", True)
+    math = {"question": "2 + 2", "domain": "math"}
+    chat = {"model": "sme-math", "messages": [{"role": "user", "content": "2 + 2"}]}
+    routes = {
+        "/api/v1/query": math,
+        "/api/v1/query/stream": math,
+        "/api/v1/collaborate": {"question": "2 + 2", "domains": ["math"]},
+        "/v1/chat/completions": chat,
+    }
+    headers = {"Authorization": f"Bearer {_token({'sub': 'caller'})}"}  # any role
+    for path, body in routes.items():
+        denied = client.post(path, json=body)
+        assert denied.status_code == 401, path
+        assert denied.headers["WWW-Authenticate"] == "Bearer"
+        assert client.post(path, json=body, headers=headers).status_code == 200, path
+    denied = client.post("/v1/chat/completions", json=chat).json()
+    assert denied["error"]["type"] == "authentication_error"
+
+
 def test_dev_bypass_allows_fine_tune_without_a_token(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:

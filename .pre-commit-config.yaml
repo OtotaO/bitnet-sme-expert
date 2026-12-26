@@ -1,18 +1,11 @@
 repos:
   # Ruff replaces black + isort + flake8 + pyupgrade in one tool (2026 standard).
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.7.4
+    rev: v0.15.15  # keep in step with ruff in uv.lock
     hooks:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
-
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.13.0
-    hooks:
-      - id: mypy
-        additional_dependencies: [pydantic>=2.9, fastapi, types-redis]
-        args: [--ignore-missing-imports]
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -25,13 +18,16 @@ repos:
       - id: check-added-large-files
         args: [--maxkb=2000]
 
-  # Billing-immune local CI: GitHub Actions billing-blocks at the account level,
-  # silently killing CI. The hooks above are the lint/format/typecheck half of
-  # ci.yml but run only at commit time. This pre-push stage mirrors ci.yml's TEST
-  # job so the full suite runs locally before any push (zero Actions minutes).
-  # Register it once with: pre-commit install --hook-type pre-push
+  # Run from the project environment, so they use the locked versions CI uses.
+  # The tests run at push time: pre-commit install --hook-type pre-push
   - repo: local
     hooks:
+      - id: mypy
+        name: mypy
+        entry: uv run mypy app
+        language: system
+        pass_filenames: false
+        types: [python]
       - id: pytest-ci-mirror
         name: pytest (CI mirror, pre-push)
         entry: uv run pytest tests --ignore=tests/eval

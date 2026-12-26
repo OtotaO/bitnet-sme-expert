@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import dspy
@@ -43,20 +44,36 @@ def test_needle_in(needle: str, text: str, expected: bool) -> None:
     assert needle_in(needle, text) is expected
 
 
-def test_math_metric_equals_exact_forms_and_refuses_towers(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sympy
-
+def test_math_metric_equals_exact_forms_and_refuses_towers() -> None:
     from tests.eval.test_eval import math_metric
 
     example = SimpleNamespace(answer="5/6")
     assert math_metric(example, SimpleNamespace(answer="1/2 + 1/3")) == 1.0
     assert math_metric(example, SimpleNamespace(answer="1")) == 0.0
-
-    def _boom(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("sympify must not run on a refused expression")
-
-    monkeypatch.setattr(sympy, "sympify", _boom)
     assert math_metric(example, SimpleNamespace(answer="9**9**9**9")) == 0.0
+
+
+def test_math_metric_does_not_execute_model_output(tmp_path: Path) -> None:
+    from tests.eval.test_eval import math_metric
+
+    marker = tmp_path / "pwned"
+    payload = f"__import__('pathlib').Path({str(marker)!r}).touch()"
+    assert math_metric(SimpleNamespace(answer="1"), SimpleNamespace(answer=payload)) == 0.0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("split", ["train", "holdout"])
+def test_every_math_gold_answer_is_gradable(split: str) -> None:
+    """A gold answer the safe parser rejects would score every response 0."""
+    from tests.eval.loader import load_split
+    from tests.eval.test_eval import math_metric
+
+    for example in load_split("math", split):
+        # Rewritten, so equality cannot come from the plain-text fallback.
+        shifted = SimpleNamespace(answer=f"({example.answer}) + 0")
+        assert math_metric(example, shifted) == 1.0, example.answer
+        wrong = SimpleNamespace(answer=f"({example.answer}) + 1")
+        assert math_metric(example, wrong) == 0.0, example.answer
 
 
 @pytest.mark.parametrize("domain", ["math", "code", "general", "code_exec"])

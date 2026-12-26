@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import dspy
 import pytest
 
@@ -35,22 +37,32 @@ def test_fallbacks_env_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert llm.with_overrides(lm, temperature=0.0).fallback_chain == spec.fallbacks
 
 
+@pytest.mark.parametrize("use_async", [False, True])
 def test_fallback_does_not_inherit_the_primary_endpoint_or_key(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_async: bool
 ) -> None:
-    """A fallback is another provider: it must not get the primary's base/key."""
+    """A fallback must not get the primary's base/key.
+
+    LiteLLM passes both on when the two models share a provider prefix, as
+    ``openai/<local model>`` and ``openai/gpt-4o-mini`` do.
+    """
     import litellm
 
     seen: list[dict] = []
-    real = litellm.acompletion
+    real_sync, real_async = litellm.completion, litellm.acompletion
 
-    async def spy(**kwargs):
+    def record(kwargs: dict) -> dict:
         seen.append({k: kwargs.get(k) for k in ("model", "api_base", "api_key")})
         if kwargs["model"] == "openai/backup":
-            kwargs["mock_response"] = "from the backup"
-        return await real(**kwargs)
+            return {**kwargs, "mock_response": "from the backup"}
+        return kwargs
 
-    monkeypatch.setattr(litellm, "acompletion", spy)
+    async def spy_async(**kwargs):
+        return await real_async(**record(kwargs))
+
+    # Which of the two LiteLLM retries through depends on its version.
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: real_sync(**record(kwargs)))
+    monkeypatch.setattr(litellm, "acompletion", spy_async)
     monkeypatch.setenv("PRIMARY_KEY", "primary-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "provider-env-key")
     lm = llm.LMSpec(
@@ -64,10 +76,13 @@ def test_fallback_does_not_inherit_the_primary_endpoint_or_key(
 
     # Twice: LiteLLM consumes the fallback dicts it is handed, so a chain that
     # is not rebuilt per call works exactly once.
-    assert lm("ping") == ["from the backup"]
-    assert lm("ping again") == ["from the backup"]
+    def ask(prompt: str) -> list[str]:
+        return asyncio.run(lm.acall(prompt)) if use_async else lm(prompt)
+
+    assert ask("ping") == ["from the backup"]
+    assert ask("ping again") == ["from the backup"]
     backups = [s for s in seen if s["model"] == "openai/backup"]
-    assert len(backups) == 2, seen
+    assert len(backups) >= 2, seen
     assert all(b["api_base"] is None and b["api_key"] != "primary-secret" for b in backups)
 
 

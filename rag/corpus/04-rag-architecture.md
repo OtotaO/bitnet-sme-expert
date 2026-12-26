@@ -13,7 +13,8 @@ tool backed by hybrid search with cross-encoder rerank."
    jointly, reorders, returns top 5.
 4. **DSPy ReAct loop** — the LLM sees the retrieved passages, decides
    whether to refine the query and retrieve again (up to `RAG_MAX_ITERS`),
-   or stop and write the final answer with citations.
+   or stop and write the final answer. Retrieved passages are returned in the
+   response's `sources`.
 
 ## Why each piece
 
@@ -33,8 +34,9 @@ tool backed by hybrid search with cross-encoder rerank."
 ## Failure modes
 
 The factory (`app/retrieval/factory.py`) catches build errors — missing
-extra, missing index, missing model — and returns `None`. GeneralProgram
-falls back to plain ChainOfThought instead of failing requests. The log
+extra, missing index — at startup and returns `None`, and GeneralProgram uses
+plain ChainOfThought. If the models or a search fail later, the LLM is told
+retrieval failed and answers without it. The log
 event `rag.retriever.build_failed` surfaces the underlying cause so an
 operator can diagnose without an outage.
 

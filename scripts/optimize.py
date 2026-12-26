@@ -15,6 +15,7 @@ The metric callables and gold sets are reused from ``tests/eval``.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
@@ -27,6 +28,7 @@ import dspy
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
 from app.llm import configure_dspy, get_lm
+from scripts.run_eval import wilson_interval
 from tests.eval.exec import code_exec_metric
 from tests.eval.loader import load_split
 from tests.eval.test_eval import code_metric, general_metric, math_metric, to_fraction
@@ -62,13 +64,13 @@ def _optimize_miprov2(program, devset, metric, auto: str):
     return optimizer.compile(program, trainset=devset)
 
 
-def _optimize_gepa(program, devset, metric, reflection_lm: str):
+def _optimize_gepa(program, devset, metric, auto: str, reflection_lm: str):
     from dspy.teleprompt import GEPA
 
     optimizer = GEPA(
         metric=metric,
         reflection_lm=dspy.LM(reflection_lm, max_tokens=2048),
-        auto="light",
+        auto=auto,
     )
     return optimizer.compile(program, trainset=devset)
 
@@ -85,8 +87,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    # Pin temperature=0 so the baseline-vs-compiled delta is reproducible and a
-    # win/loss isn't sampling noise. Honored by app/llm.py:_resolve_spec.
+    # Pin temperature=0 to take most sampling noise out of the baseline-vs-compiled
+    # delta. It does not make hosted models deterministic, hence the intervals below. Honored by app/llm.py:_resolve_spec.
     for role in ("router", "math", "code", "general"):
         os.environ.setdefault(f"DSPY_LM_{role.upper()}_TEMPERATURE", "0.0")
 
@@ -118,7 +120,9 @@ def main() -> int:
         if args.optimizer == "miprov2":
             compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
         else:
-            compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
+            compiled = _optimize_gepa(
+                baseline_program, trainset, metric, args.auto, args.reflection_lm
+            )
 
         optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")
@@ -130,7 +134,13 @@ def main() -> int:
     compiled.save(str(output))
     print(f"Saved compiled program to {output}")
 
+    n = len(holdout)
+
+    def interval(score: float) -> list[float]:
+        return [round(bound, 4) for bound in wilson_interval(round(score * n), n)]
+
     summary = {
+        "date": dt.datetime.now(dt.UTC).date().isoformat(),
         "domain": args.domain,
         "optimizer": args.optimizer,
         "auto": args.auto,
@@ -140,7 +150,10 @@ def main() -> int:
         "optimized": optimized_score,
         "delta": optimized_score - baseline_score,
         "n_train": len(trainset),
-        "n_holdout": len(holdout),
+        "n_holdout": n,
+        # 95% Wilson intervals. When they overlap, one run does not settle it.
+        "baseline_ci95": interval(baseline_score),
+        "optimized_ci95": interval(optimized_score),
     }
     RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
     receipt = RECEIPTS_DIR / f"{args.domain}-{args.optimizer}.json"

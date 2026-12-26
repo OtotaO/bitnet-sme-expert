@@ -43,6 +43,7 @@ fill in a small contract.
            return MyProgram()
 
        # Optional overrides:
+       # STREAM_FIELDS — signature output fields streamed as the answer
        # _format_prediction(self, prediction) -> {"response", "metadata", ...}
        # _invoke(self, input_text, context, **kwargs) -> dspy.Prediction
        #   (default calls self.program(question=input_text))
@@ -50,7 +51,8 @@ fill in a small contract.
 
 4. **Add an LM spec** for the new role in `app/llm.py` (`_DEFAULT_SPECS`), or rely
    on a `DSPY_LM_<ROLE>` env override.
-5. **Register it** in `app/main.py:_register_experts(...)` via
+5. **Register it** in `app/bootstrap.py:register_experts(...)` (shared by the API
+   and the MCP server) via
    `service.register_expert_class(domain=..., expert_class=..., config=...)`.
 6. **Add a gold split + metric** for the eval gate: a
    `tests/eval/datasets/<domain>.train.jsonl` / `.holdout.jsonl` pair, the input

@@ -1,0 +1,17 @@
+# Secrets and local state must never reach a build context or an image layer.
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.db
+.git
+.venv
+**/__pycache__
+.coverage
+coverage.xml
+.mypy_cache
+.pytest_cache
+.ruff_cache
+rag/index
+models
+mlruns

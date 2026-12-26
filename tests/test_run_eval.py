@@ -123,3 +123,59 @@ def test_lower_bound_gate_is_stricter_than_point(monkeypatch: pytest.MonkeyPatch
     assert point["passed"] is True
     assert lower["passed"] is False
     assert lower["ci95"][0] < 0.6 <= lower["score"]
+
+
+def test_compiled_flag_scores_the_compiled_program(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The README sent people to a command that never loaded compiled programs."""
+    import dspy
+
+    class Program(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict("question -> answer")
+
+    compiled = Program()
+    compiled.predict.demos = [{"question": "q", "answer": "a"}]
+    compiled.save(str(tmp_path / "math.json"))
+
+    scored: list[Program] = []
+
+    class FakeEvaluate:
+        def __init__(self, **_: object) -> None: ...
+
+        def __call__(self, program: Program, **_: object) -> object:
+            scored.append(program)
+            return type("Result", (), {"score": 100.0, "results": []})()
+
+    monkeypatch.setattr(run_eval, "COMPILED_DIR", tmp_path)
+    monkeypatch.setattr(dspy, "Evaluate", FakeEvaluate)
+    monkeypatch.setattr(
+        run_eval, "_build", lambda *_: (Program(), [object()], lambda *_: True, "sympy", "math")
+    )
+
+    assert run_eval.run_domain("math", 0.5, 1)["program"] == "baseline"
+    result = run_eval.run_domain("math", 0.5, 1, compiled=True)
+    assert result["program"] == "compiled"
+    assert [len(p.predict.demos) for p in scored] == [0, 1]
+
+    with pytest.raises(FileNotFoundError, match=r"optimize\.py"):
+        run_eval.run_domain("code", 0.5, 1, compiled=True)
+
+
+def test_receipt_table_is_not_stale_just_because_a_day_passed(tmp_path: Path) -> None:
+    """``--check`` runs in CI; comparing against today's date would fail it daily."""
+    from scripts import write_eval_receipt as receipts
+
+    readme = tmp_path / "README.md"
+    data = tmp_path / "receipts"
+    data.mkdir()
+    (data / "math-x.json").write_text('{"domain": "math", "baseline": 0.6}')
+    rows = receipts.render_block(receipts._load_receipts(data), "2020-01-01")
+    readme.write_text(f"{receipts.BEGIN}\n{rows}\n{receipts.END}\n")
+    args = ["--readme", str(readme), "--receipts-dir", str(data), "--check"]
+    assert receipts.main(args) == 0
+
+    (data / "math-x.json").write_text('{"domain": "math", "baseline": 0.7}')
+    assert receipts.main(args) == 1

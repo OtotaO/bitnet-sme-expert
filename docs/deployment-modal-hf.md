@@ -98,11 +98,25 @@ modal run scripts/modal_finetune.py::train \
 ```
 
 The adapter lands at `https://huggingface.co/your-org/llama-3.3-70b-domain-lora`.
-To deploy the fine-tuned model:
+It is a LoRA adapter, not a full model, and `modal_serve.py` serves full models
+only. Merge it into its base first, on a machine with room for the weights:
+
+```python
+from peft import AutoPeftModelForCausalLM
+from transformers import AutoTokenizer
+
+adapter = "your-org/llama-3.3-70b-domain-lora"
+model = AutoPeftModelForCausalLM.from_pretrained(adapter, torch_dtype="auto")
+model.merge_and_unload().push_to_hub("your-org/llama-3.3-70b-domain")
+AutoTokenizer.from_pretrained(adapter).push_to_hub("your-org/llama-3.3-70b-domain")
+```
+
+If you trained on a pre-quantized base (`...-bnb-4bit`), merge into the
+full-precision version of it instead. Then serve the merged repo with Recipe 2:
 
 ```bash
-# Re-serve the merged model with Recipe 2, pointed at the fine-tune output:
-export MODEL_NAME="your-org/llama-3.3-70b-domain-lora"
+export MODEL_NAME="your-org/llama-3.3-70b-domain"
+export API_KEY="$(openssl rand -hex 16)"
 modal deploy scripts/modal_serve.py
 ```
 
@@ -161,7 +175,7 @@ to a different URL.
 ## Specialization is what stays constant
 
 The point of the project is the specialization layer (DSPy programs +
-optional ReAct tools + optional RAG + optional cache compilation), not any
+optional ReAct tools + optional RAG + optional compiled prompts), not any
 particular runtime. BitNet remains supported and documented because the
 laptop-grade-latency story is real, but it's not the only path — and for
 teams with cloud credits, *probably not the recommended one for a v1

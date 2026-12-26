@@ -17,6 +17,8 @@ Graders (see ``tests/eval/``):
   limited subprocess on this machine, which is why it is an explicit opt-in.
 * ``--general-metric needle`` (default) matches gold needles as words;
   ``judge`` asks an LLM judge (``DSPY_LM_JUDGE``).
+* ``--compiled`` scores ``compiled/<domain>.json`` (what a server with that file
+  serves) instead of the program as written. CI scores the latter.
 * ``--gate point`` (default) passes when the score meets the threshold;
   ``lower`` requires the 95% Wilson *lower bound* to meet it — the honest gate
   when you can afford the larger N it needs.
@@ -103,7 +105,7 @@ def _set_per_role_lm(domain: str, lm: str | None) -> None:
 
 
 def _pin_temperature(temperature: float) -> None:
-    """Pin every role's sampling temperature for a reproducible eval.
+    """Pin every role's sampling temperature to reduce run-to-run noise.
 
     Each domain is evaluated under its own role LM (as in serving); the judge
     role is pinned too so a judged score does not add sampling noise.
@@ -131,6 +133,7 @@ def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, flo
 
 
 MAX_REPORTED_FAILURES = 25
+COMPILED_DIR = REPO_ROOT / "compiled"
 
 
 def run_domain(
@@ -140,8 +143,14 @@ def run_domain(
     *,
     grader: str | None = None,
     gate: str = "point",
+    compiled: bool = False,
 ) -> dict[str, object]:
     program, examples, metric, label, dataset = _build(domain, grader)
+    if compiled:
+        path = COMPILED_DIR / f"{domain}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} does not exist; run scripts/optimize.py first")
+        program.load(str(path))
     n = len(examples)
     evaluator = dspy.Evaluate(devset=examples, num_threads=num_threads, display_progress=False)
     # Run under the domain's own role LM, exactly as serving does. Without this
@@ -167,6 +176,7 @@ def run_domain(
         "domain": domain,
         "split": "holdout",
         "dataset": dataset,
+        "program": "compiled" if compiled else "baseline",
         "metric": label,
         "lm": getattr(lm, "model", "unknown"),
         "n": n,
@@ -214,7 +224,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--temperature",
         type=float,
         default=0.0,
-        help="Sampling temperature pinned for a reproducible eval (default 0.0).",
+        help="Sampling temperature pinned to reduce run-to-run noise (default 0.0).",
     )
     parser.add_argument(
         "--code-metric",
@@ -234,6 +244,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         default="point",
         help="Gate on the point estimate, or on the 95%% Wilson lower bound.",
     )
+    parser.add_argument(
+        "--compiled",
+        action="store_true",
+        help="Score compiled/<domain>.json instead of the uncompiled program.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     graders = {"math": None, "code": args.code_metric, "general": args.general_metric}
 
@@ -247,21 +262,22 @@ def main(argv: Iterable[str] | None = None) -> int:
     results: list[dict[str, object]] = []
     setup_failed = False
     for domain in domains:
+        threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[domain]
         try:
-            threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[domain]
             result = run_domain(
                 domain,
                 threshold=threshold,
                 num_threads=args.num_threads,
                 grader=graders[domain],
                 gate=args.gate,
+                compiled=args.compiled,
             )
         except Exception as exc:
             result = {
                 "domain": domain,
                 "n": 0,
                 "score": 0.0,
-                "threshold": DEFAULT_THRESHOLDS[domain],
+                "threshold": threshold,
                 "passed": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }

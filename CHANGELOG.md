@@ -6,19 +6,73 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **A question to the math expert could run code in the server.** The tools passed
+  model-written text to `sympy.sympify`, which is `eval`. Expressions now go
+  through an allowlisting parser that never evaluates text
+  (`app/dspy_modules/safe_math.py`), and sympy runs in worker processes that have
+  time, memory and output limits and are killed when they exceed them. Versions up
+  to and including 3.1.0 are affected.
+- Known-vulnerable locked dependencies upgraded, including starlette, aiohttp,
+  pyjwt, litellm, urllib3 and mcp. The security job had been auditing a fresh
+  resolve instead of `uv.lock`, so it missed them. Four advisories in orjson and
+  pillow have no fix; `security.yml` records why they do not apply here.
+- `scripts/modal_serve.py` never passed `MODEL_NAME` and `API_KEY` into the
+  container, so every deployment served the default model with the key
+  `local-dev`. **If you deployed it, redeploy.** `API_KEY` is now required.
+- Error responses no longer include exception text,
+  submitted input, or database driver messages, and query strings are not logged.
+- docker-compose publishes its databases on loopback only.
+
+### Breaking
+- An unknown `ENVIRONMENT`, an unparseable `RATE_LIMIT`, or (whenever auth is
+  enforced) a missing, placeholder or under-32-character `JWT_SECRET_KEY` stops
+  startup. `ENVIRONMENT=staging` now enforces auth like production.
+- The `finance`, `health` and `legal` domains are gone from the API. No expert
+  existed for them; such requests were answered by an unrelated one.
+- `/api/v1/feedback` is rate-limited. Provider failures return 502, not 500.
+- Settings nothing read are removed: `SECRET_KEY`, `ACCESS_TOKEN_EXPIRE_MINUTES`,
+  `DEBUG`, `ENABLE_STRUCTURED_LOGGING`, `ENABLE_METRICS`, `METRICS_PORT`,
+  `ENABLE_TRACING`, `SLO_*`, `DATABASE_ECHO`. Leaving them set is harmless.
+- Prometheus labels use the route template, so per-URL series disappear.
+
+### Added
+- `REQUIRE_AUTH_FOR_QUERIES`: put the question-answering routes behind a token.
+- Rate limits shared between workers through `REDIS_URL`, falling back to
+  per-process counting if Redis is down. Before, N workers allowed N times the
+  limit.
+- `/metrics` totals across workers (`PROMETHEUS_MULTIPROC_DIR`, set in the image).
+- `CODE_SANDBOX_TIMEOUT_S`: sandboxed snippets that never return are killed.
+- `run_eval.py --compiled` scores a compiled program. The documented command for
+  that scored the uncompiled one.
+- Receipts carry their date and 95% intervals. `optimize.py --auto` applies to GEPA.
+- CI starts the built image and queries it; `mypy app` is clean and blocking.
+
 ### Fixed
+- `DATABASE_URL` in `.env` was ignored, and the documented `postgresql+asyncpg://`
+  URL could not work with the synchronous engine. Any Postgres URL now uses
+  psycopg 3, and the image includes it.
+- `LOG_FORMAT=text` now takes effect.
+- RAG: the hybrid query raised on every call, `sources` was never filled, and a
+  missing index failed each question instead of disabling retrieval at startup.
+- An expert whose compiled program fails to load is rebuilt instead of being left
+  half-loaded, and one failing expert no longer hides its error.
+- Fine-tuning works with current TRL (`processing_class`).
+- The production image could not write its default SQLite file, and either image
+  could build with dependencies other than the locked ones.
+- The eval job passes only on exit code 0; a crash used to read as a pass.
 - `evaluate_expression` (the ReAct math tool) called `.evalf()`, so `1/2 + 1/3`
   and `sqrt(144)` came back as floats. It now returns exact values (`5/6`,
   `12`), matching the fast-path and the simplest-form signature.
 - `ENABLE_RATE_LIMITING` was unread, so setting it `false` did not disable the
   limiter. The flag is applied on each request. Paid routes still use
   `RATE_LIMIT` when the flag is on.
-- Derivative and series orders above 8 are refused before sympy runs. A series
-  order of 30 on `exp(sin(x))` does not finish, and that worker thread cannot
-  be killed. The math grader refuses the same unbounded expressions the serving
-  guard does, instead of `sympify`-ing them.
+- Derivative and series orders above 8 are refused before sympy runs.
 
 ### Removed
+- Unused dependencies: structlog, passlib, tenacity, aiosqlite, asyncpg,
+  python-multipart, respx.
+- `docs/coverage-report.md`, an empty template nothing linked to.
 - The inert response cache (`app/utils/cache.py`, `POST /cache/clear`,
   `GET /cache/stats`) and settings nothing read: `DEFAULT_MODEL`, `MAX_TOKENS`,
   `TEMPERATURE`, `TOP_P`, `CACHE_TTL`, `ENABLE_CACHING`, `REQUEST_TIMEOUT`.

@@ -23,7 +23,7 @@ top-30 candidates
 BGE-Reranker-v2-m3 (cross-encoder)
    │
    ▼
-top-5 → cited in the answer
+top-5 → the model; listed in `sources`
 ```
 
 Models, all opt-in via the `[rag]` extra:
@@ -53,7 +53,7 @@ RAG_ENABLED=1 RAG_INDEX_PATH=rag/index make dev
 builds the LanceDB index from the bundled corpus. Once running, the
 GeneralExpert can answer questions about the project itself — DSPy basics,
 the specialization thesis, BitNet, env knobs, the RAG architecture — with
-citations back to the source markdown files.
+the source markdown files listed.
 
 To point at your own corpus instead, replace the files under `rag/corpus/`
 or pass `--source-dir`:
@@ -63,9 +63,10 @@ uv run python scripts/build_rag_index.py --source-dir my-docs --index-path my-in
 RAG_ENABLED=1 RAG_INDEX_PATH=my-index make dev
 ```
 
-When RAG is enabled, every `GeneralExpert` response includes the cited
-sources via the canonical `ExpertOutput.sources` field — no special-case
-handling required downstream.
+When RAG is enabled, `GeneralExpert` responses list the passages the model
+retrieved in the canonical `sources` field. These are what it looked at; nothing
+checks that the answer relies on each of them. The list is empty when the model
+chose not to retrieve.
 
 ## Why agentic, not one-shot
 
@@ -129,14 +130,15 @@ today were native hybrid + native multivector + the ColBERT upgrade path.
 ## Failure modes
 
 The factory in `app/retrieval/factory.py` catches build errors (missing
-extra, missing index, missing model) and returns `None`. `GeneralProgram`
-then falls back to plain `ChainOfThought` instead of failing the request.
-Logs surface `rag.retriever.build_failed` so the operator can fix the
+extra, missing index) at startup and returns `None`, and `GeneralProgram` then
+uses plain `ChainOfThought`. The embedding and reranking models load on first
+use; if that or a search fails, the model is told retrieval failed and answers
+without it. Logs surface `rag.retriever.build_failed` so the operator can fix the
 underlying issue without an outage.
 
 ## Re-indexing
 
-The ingest script writes a fresh table every time (`drop_table` → `create_table`)
+The ingest script writes a fresh table every time (`create_table(mode="overwrite")`)
 so re-runs are idempotent. `make rag-clean` drops the local index; the next
 `make rag-index` rebuilds it from `rag/corpus/`. For an incremental update
 strategy (add new rows without rebuilding), see [LanceDB's `table.add()` docs](https://lancedb.com/docs/concepts/data-management/);
@@ -152,12 +154,12 @@ of chunks to just rebuild.
 - `02-dspy-primer.md` — DSPy concepts used in the codebase.
 - `03-bitnet-and-specialization.md` — BitNet + the three-knobs thesis.
 - `04-rag-architecture.md` — this pipeline.
-- `05-env-knobs.md` — every env var the service reads.
+- `05-env-knobs.md` — the main env vars.
 
 These are real, accurate, project-specific docs — not Lorem Ipsum. After
 `make rag-up`, you can ask the GeneralExpert questions like *"What does
 `CODE_SANDBOX_ENABLED` do?"* or *"Why hybrid retrieval over pure dense?"*
-and get cited answers grounded in this corpus.
+and get answers drawn from this corpus, with the passages listed.
 
 ## References
 

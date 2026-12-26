@@ -1,51 +1,35 @@
-"""Custom exceptions and HTTP error handlers for dspy-sme-expert."""
+"""Application exceptions and the handlers that turn errors into JSON.
+
+Every error body has the same shape: ``{error, code, message, details, path,
+method}``. Routes under ``/v1`` use OpenAI's shape instead (see ``app/main.py``).
+"""
+
+from __future__ import annotations
 
 import logging
-import traceback
 import uuid
 from enum import StrEnum
 from typing import Any
 
-from fastapi import HTTPException, Request, status
+import dspy
+import openai
+from fastapi import Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 logger = logging.getLogger(__name__)
 
 
 class ErrorCode(StrEnum):
-    """Standard error codes for the application."""
-
-    # General errors
     INTERNAL_SERVER_ERROR = "INTERNAL_SERVER_ERROR"
     VALIDATION_ERROR = "VALIDATION_ERROR"
-    NOT_FOUND = "NOT_FOUND"
-    UNAUTHORIZED = "UNAUTHORIZED"
-    FORBIDDEN = "FORBIDDEN"
-    RATE_LIMITED = "RATE_LIMITED"
-
-    # Expert system errors
-    EXPERT_NOT_FOUND = "EXPERT_NOT_FOUND"
-    EXPERT_INITIALIZATION_ERROR = "EXPERT_INITIALIZATION_ERROR"
-    EXPERT_GENERATION_ERROR = "EXPERT_GENERATION_ERROR"
-    EXPERT_TIMEOUT = "EXPERT_TIMEOUT"
-
-    # Model errors
-    MODEL_NOT_AVAILABLE = "MODEL_NOT_AVAILABLE"
-    MODEL_QUOTA_EXCEEDED = "MODEL_QUOTA_EXCEEDED"
-    MODEL_INVALID_REQUEST = "MODEL_INVALID_REQUEST"
-    MODEL_AUTHENTICATION_ERROR = "MODEL_AUTHENTICATION_ERROR"
-
-    # Database errors
-    DATABASE_CONNECTION_ERROR = "DATABASE_CONNECTION_ERROR"
-    DATABASE_OPERATION_ERROR = "DATABASE_OPERATION_ERROR"
-
-    # Fine-tuning errors
-    FINE_TUNING_ERROR = "FINE_TUNING_ERROR"
-    FINE_TUNING_DATA_ERROR = "FINE_TUNING_DATA_ERROR"
+    UPSTREAM_ERROR = "UPSTREAM_ERROR"
 
 
 class AppException(Exception):
-    """Base exception class for BitNet SME Expert System."""
+    """An error with a status and a message that are safe to show the caller."""
 
     def __init__(
         self,
@@ -53,7 +37,7 @@ class AppException(Exception):
         code: ErrorCode = ErrorCode.INTERNAL_SERVER_ERROR,
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
         details: dict[str, Any] | None = None,
-    ):
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
@@ -61,256 +45,101 @@ class AppException(Exception):
         self.details = details or {}
 
 
-class ValidationException(AppException):
-    """Raised when input validation fails."""
+class UpstreamModelException(AppException):
+    """The model provider failed, or answered with something unusable.
 
-    def __init__(self, message: str = "Validation failed", details: dict[str, Any] | None = None):
+    Only the exception *type* reaches the caller: provider messages can quote
+    keys, endpoints and prompts.
+    """
+
+    def __init__(self, cause: BaseException) -> None:
         super().__init__(
-            message=message,
-            code=ErrorCode.VALIDATION_ERROR,
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            details=details,
+            f"Upstream model error ({type(cause).__name__}).",
+            code=ErrorCode.UPSTREAM_ERROR,
+            status_code=status.HTTP_502_BAD_GATEWAY,
         )
 
 
-class ExpertNotFoundException(AppException):
-    """Raised when a requested expert is not found."""
+def is_upstream_error(exc: BaseException) -> bool:
+    """Whether ``exc`` came from the provider rather than from this service.
 
-    def __init__(self, expert_name: str, available_experts: list | None = None):
-        message = f"Expert '{expert_name}' not found"
-        details = {"expert_name": expert_name}
-        if available_experts:
-            details["available_experts"] = available_experts
-
-        super().__init__(
-            message=message,
-            code=ErrorCode.EXPERT_NOT_FOUND,
-            status_code=status.HTTP_404_NOT_FOUND,
-            details=details,
-        )
+    LiteLLM maps every provider's errors onto the ``openai`` exception types;
+    DSPy raises ``AdapterParseError`` for a completion it cannot parse.
+    """
+    return isinstance(exc, openai.OpenAIError | dspy.utils.exceptions.AdapterParseError)
 
 
-class ExpertInitializationException(AppException):
-    """Raised when expert initialization fails."""
-
-    def __init__(self, expert_name: str, reason: str):
-        message = f"Failed to initialize expert '{expert_name}': {reason}"
-        super().__init__(
-            message=message,
-            code=ErrorCode.EXPERT_INITIALIZATION_ERROR,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            details={"expert_name": expert_name, "reason": reason},
-        )
-
-
-class ExpertGenerationException(AppException):
-    """Raised when expert generation fails."""
-
-    def __init__(self, expert_name: str, reason: str, retry_count: int = 0):
-        message = f"Expert '{expert_name}' failed to generate response: {reason}"
-        super().__init__(
-            message=message,
-            code=ErrorCode.EXPERT_GENERATION_ERROR,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            details={"expert_name": expert_name, "reason": reason, "retry_count": retry_count},
-        )
-
-
-class ExpertTimeoutException(AppException):
-    """Raised when expert operation times out."""
-
-    def __init__(self, expert_name: str, timeout_seconds: int):
-        message = f"Expert '{expert_name}' timed out after {timeout_seconds} seconds"
-        super().__init__(
-            message=message,
-            code=ErrorCode.EXPERT_TIMEOUT,
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            details={"expert_name": expert_name, "timeout_seconds": timeout_seconds},
-        )
-
-
-class ModelException(AppException):
-    """Base class for model-related exceptions."""
-
-    pass
-
-
-class ModelNotAvailableException(ModelException):
-    """Raised when a model is not available."""
-
-    def __init__(self, model_name: str, provider: str):
-        message = f"Model '{model_name}' from provider '{provider}' is not available"
-        super().__init__(
-            message=message,
-            code=ErrorCode.MODEL_NOT_AVAILABLE,
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            details={"model_name": model_name, "provider": provider},
-        )
-
-
-class ModelQuotaExceededException(ModelException):
-    """Raised when model quota is exceeded."""
-
-    def __init__(self, model_name: str, provider: str):
-        message = f"Quota exceeded for model '{model_name}' from provider '{provider}'"
-        super().__init__(
-            message=message,
-            code=ErrorCode.MODEL_QUOTA_EXCEEDED,
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            details={"model_name": model_name, "provider": provider},
-        )
-
-
-class ModelAuthenticationException(ModelException):
-    """Raised when model authentication fails."""
-
-    def __init__(self, provider: str):
-        message = f"Authentication failed for provider '{provider}'"
-        super().__init__(
-            message=message,
-            code=ErrorCode.MODEL_AUTHENTICATION_ERROR,
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            details={"provider": provider},
-        )
-
-
-class DatabaseException(AppException):
-    """Raised when database operations fail."""
-
-    def __init__(self, message: str = "Database operation failed", operation: str | None = None):
-        super().__init__(
-            message=message,
-            code=ErrorCode.DATABASE_OPERATION_ERROR,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            details={"operation": operation} if operation else {},
-        )
-
-
-class FineTuningException(AppException):
-    """Raised when fine-tuning operations fail."""
-
-    def __init__(self, message: str = "Fine-tuning operation failed", phase: str | None = None):
-        super().__init__(
-            message=message,
-            code=ErrorCode.FINE_TUNING_ERROR,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            details={"phase": phase} if phase else {},
-        )
-
-
-class RateLimitException(AppException):
-    """Raised when rate limits are exceeded."""
-
-    def __init__(self, message: str = "Rate limit exceeded", retry_after: int | None = None):
-        super().__init__(
-            message=message,
-            code=ErrorCode.RATE_LIMITED,
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            details={"retry_after": retry_after} if retry_after else {},
-        )
-
-
-async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
-    """Handle BitNet SME custom exceptions."""
-
-    logger.error(
-        f"BitNet SME Exception: {exc.code.value} - {exc.message}",
-        extra={
-            "error_code": exc.code.value,
-            "status_code": exc.status_code,
-            "details": exc.details,
+def _error_response(
+    request: Request,
+    status_code: int,
+    code: str,
+    message: Any,
+    details: dict[str, Any] | None = None,
+    headers: Any = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": True,
+            "code": code,
+            "message": message,
+            "details": details or {},
             "path": request.url.path,
             "method": request.method,
         },
+        headers=headers,
     )
 
-    error_response = {
-        "error": True,
-        "code": exc.code.value,
-        "message": exc.message,
-        "details": exc.details,
-        "path": request.url.path,
-        "method": request.method,
-    }
 
-    return JSONResponse(status_code=exc.status_code, content=error_response)
+async def app_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, AppException)
+    logger.error(
+        "app.exception",
+        extra={"error_code": exc.code.value, "status_code": exc.status_code, "error": exc.message},
+    )
+    return _error_response(request, exc.status_code, exc.code.value, exc.message, exc.details)
 
 
 async def validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Handle Pydantic validation exceptions."""
-
-    logger.error(
-        f"Validation error: {exc!s}",
-        extra={
-            "path": request.url.path,
-            "method": request.method,
-            "error_type": type(exc).__name__,
-        },
+    """Report which *request* fields are invalid, without echoing their values."""
+    assert isinstance(exc, RequestValidationError)
+    errors = [{k: e[k] for k in ("type", "loc", "msg") if k in e} for e in exc.errors()]
+    logger.warning("request.invalid", extra={"path": request.url.path, "errors": errors})
+    return _error_response(
+        request,
+        422,
+        ErrorCode.VALIDATION_ERROR.value,
+        "Request validation failed",
+        {"validation_errors": jsonable_encoder(errors)},
     )
 
-    # Extract validation details if available
-    details = {}
-    if hasattr(exc, "errors"):
-        details = {"validation_errors": exc.errors()}
 
-    error_response = {
-        "error": True,
-        "code": ErrorCode.VALIDATION_ERROR.value,
-        "message": "Request validation failed",
-        "details": details,
-        "path": request.url.path,
-        "method": request.method,
-    }
-
-    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content=error_response)
-
-
-async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    """Handle FastAPI HTTP exceptions."""
-
-    logger.error(
-        f"HTTP Exception: {exc.status_code} - {exc.detail}",
-        extra={"status_code": exc.status_code, "path": request.url.path, "method": request.method},
+async def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Handle HTTP errors raised by routes *and* by the router itself (404, 405)."""
+    assert isinstance(exc, HTTPException)
+    logger.log(
+        logging.ERROR if exc.status_code >= 500 else logging.INFO,
+        "http.exception",
+        extra={"status_code": exc.status_code, "path": request.url.path, "detail": exc.detail},
     )
-
-    error_response = {
-        "error": True,
-        "code": f"HTTP_{exc.status_code}",
-        "message": exc.detail,
-        "details": {},
-        "path": request.url.path,
-        "method": request.method,
-    }
-
-    return JSONResponse(status_code=exc.status_code, content=error_response)
+    # The headers carry protocol meaning: WWW-Authenticate on 401, Allow on 405.
+    return _error_response(
+        request, exc.status_code, f"HTTP_{exc.status_code}", exc.detail, headers=exc.headers
+    )
 
 
 async def general_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Handle unexpected exceptions."""
-
-    # Stable, collision-free correlation id (the old hash(str(exc)) could collide
-    # and isn't process-stable). The exception type is logged server-side but not
-    # returned to the client — it leaks internal implementation detail.
+    """Handle anything unexpected: log it all, tell the caller only a correlation id."""
     error_id = f"err_{uuid.uuid4().hex[:16]}"
-
     logger.error(
-        f"Unexpected error [{error_id}]: {exc!s}",
-        extra={
-            "error_id": error_id,
-            "error_type": type(exc).__name__,
-            "path": request.url.path,
-            "method": request.method,
-            "traceback": traceback.format_exc(),
-        },
+        "unexpected.exception",
+        exc_info=exc,
+        extra={"error_id": error_id, "path": request.url.path, "method": request.method},
     )
-
-    error_response = {
-        "error": True,
-        "code": ErrorCode.INTERNAL_SERVER_ERROR.value,
-        "message": "An unexpected error occurred",
-        "details": {"error_id": error_id},
-        "path": request.url.path,
-        "method": request.method,
-    }
-
-    return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content=error_response)
+    return _error_response(
+        request,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        ErrorCode.INTERNAL_SERVER_ERROR.value,
+        "An unexpected error occurred",
+        {"error_id": error_id},
+    )

@@ -7,6 +7,8 @@ and return the expected response envelope.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.dspy_modules.math_module import _try_fast_path
@@ -107,6 +109,73 @@ def test_python_exec_returns_error_string_on_failure() -> None:
 
     out = _python_exec("raise ValueError('boom')")
     assert out.startswith("[execution error]") or "ValueError" in out
+
+
+def test_python_exec_kills_a_snippet_that_never_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DSPy's interpreter has no timeout; ``while True`` held a worker forever."""
+    import subprocess
+    import sys
+
+    import dspy
+
+    from app.dspy_modules.code_module import _python_exec
+
+    class Hanging:
+        deno_process: subprocess.Popen[bytes] | None = None
+
+        def __enter__(self) -> Hanging:
+            return self
+
+        def __exit__(self, *_: object) -> None: ...
+
+        def __call__(self, _code: str) -> str:
+            self.deno_process = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+            self.deno_process.wait()  # returns only if somebody kills it
+            raise RuntimeError("sandbox process died")
+
+    monkeypatch.setattr(dspy, "PythonInterpreter", Hanging)
+    monkeypatch.setenv("CODE_SANDBOX_TIMEOUT_S", "1")
+    assert _python_exec("while True: pass") == "[execution error] timed out after 1s"
+
+
+async def test_broken_compiled_program_falls_back_to_the_raw_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A load that fails halfway must not leave a half-replaced program behind."""
+    import dspy
+
+    from app.experts import GeneralExpert, base_expert
+
+    (tmp_path / "general.json").write_text("{}")
+    monkeypatch.setattr(base_expert, "COMPILED_DIR", tmp_path)
+
+    def half_load(self: dspy.Module, _path: str) -> None:
+        self.predict = None
+        raise ValueError("corrupt")
+
+    monkeypatch.setattr(dspy.Module, "load", half_load)
+    expert = GeneralExpert()
+    await expert.initialize()
+    assert expert._raw_program is not None
+    assert expert._raw_program.predict is not None
+
+
+async def test_one_broken_expert_is_logged_and_does_not_stop_the_rest(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.bootstrap import register_experts
+    from app.experts import CodeExpert
+    from app.services.expert_service import ExpertService
+
+    def broken(_self: CodeExpert) -> None:
+        raise RuntimeError("no such program")
+
+    monkeypatch.setattr(CodeExpert, "_build_program", broken)
+    service = ExpertService()
+    await register_experts(service)
+    await service.initialize()
+    assert len(await service.get_all_experts()) == 2
+    assert "expert.init.failed" in caplog.text
 
 
 def test_expert_output_accepts_minimal_payload() -> None:
