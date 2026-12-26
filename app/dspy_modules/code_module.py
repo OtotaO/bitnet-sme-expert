@@ -121,6 +121,11 @@ def _python_exec(code: str) -> str:
                 output = interp(code)
             finally:
                 watchdog.cancel()
+                # Leaving the block asks Deno to stop and waits with no limit, which
+                # a snippet can outlast (a pending timer is enough). It is done: kill it.
+                if interp.deno_process is not None:
+                    interp.deno_process.kill()
+                    interp.deno_process.wait()
         return "" if output is None else str(output)
     except Exception as exc:
         if timed_out.is_set():

@@ -24,7 +24,9 @@ fill in a small contract.
 
 ## Add a new domain expert (end to end)
 
-1. **Add the domain** to `ExpertDomain` in `app/schemas/base.py`.
+1. **Add the domain** to `ExpertDomain` in `app/schemas/base.py`, and to the
+   `Domain` literal in `app/dspy_modules/signatures.py`, or the router can never
+   pick it.
 2. **Write the signature + program** in `app/dspy_modules/` — a `dspy.Signature`
    describing inputs/outputs and a `dspy.Module` (e.g. `dspy.ChainOfThought` or
    `dspy.ReAct`). Export it from `app/dspy_modules/__init__.py`.
@@ -45,20 +47,23 @@ fill in a small contract.
        # Optional overrides:
        # STREAM_FIELDS — signature output fields streamed as the answer
        # _format_prediction(self, prediction) -> {"response", "metadata", ...}
-       # _invoke(self, input_text, context, **kwargs) -> dspy.Prediction
-       #   (default calls self.program(question=input_text))
+       # _program_inputs(self, input_text, context) -> dict
+       #   keyword arguments for the program, streamed or not
+       #   (default {"question": input_text})
    ```
 
-4. **Add an LM spec** for the new role in `app/llm.py` (`_DEFAULT_SPECS`), or rely
-   on a `DSPY_LM_<ROLE>` env override.
+4. **Add an LM spec** for the new role to `_DEFAULT_SPECS` in `app/llm.py`. This is
+   required: `DSPY_LM_<ROLE>` overrides an entry, it does not create one.
 5. **Register it** in `app/bootstrap.py:register_experts(...)` (shared by the API
    and the MCP server) via
-   `service.register_expert_class(domain=..., expert_class=..., config=...)`.
+   `service.register_expert_class(domain=..., expert_class=..., config=...)`. One
+   instance of every registered class is created at startup.
 6. **Add a gold split + metric** for the eval gate: a
    `tests/eval/datasets/<domain>.train.jsonl` / `.holdout.jsonl` pair, the input
    fields in `tests/eval/loader.py:DOMAIN_INPUTS`, a metric in
-   `tests/eval/test_eval.py`, and a threshold in
-   `scripts/run_eval.py:DEFAULT_THRESHOLDS`.
+   `tests/eval/test_eval.py`, and in `scripts/run_eval.py` an entry in each of
+   `_PROGRAMS`, `_GRADERS`, `_DEFAULT_GRADER` and `DEFAULT_THRESHOLDS`. To compile
+   it, add it to `DOMAINS` in `scripts/optimize.py`.
 
 ## Usage
 

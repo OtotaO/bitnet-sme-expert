@@ -71,6 +71,23 @@ jobs:
           name: coverage
           path: coverage.xml
 
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Static scan and locked-dependency audit
+        run: ./scripts/security_audit.sh
+
   build-container:
     name: build-container
     runs-on: ubuntu-latest
@@ -101,3 +118,11 @@ jobs:
           # Summed across workers, whichever one answers the scrape.
           curl -fsS localhost:8000/metrics | grep 'http_requests_total{.*path="/api/v1/query"' | grep -q ' 8.0$'
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/api/v1/training/jobs)" = 401
+
+      # The only place the Deno/Pyodide sandbox runs for real.
+      - name: Run code in the sandbox variant
+        run: |
+          docker build --build-arg INSTALL_DENO=1 --target production -t dspy-sme-expert:deno .
+          docker run --rm -e CODE_SANDBOX_TIMEOUT_S=120 dspy-sme-expert:deno python -c \
+            "from app.dspy_modules.code_module import _python_exec; print(_python_exec('print(6 * 7)'))" \
+            | tee /dev/stderr | grep -qx 42

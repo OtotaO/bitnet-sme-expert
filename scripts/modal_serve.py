@@ -9,8 +9,8 @@ Usage (deploy as a persistent service):
     modal deploy scripts/modal_serve.py
 
 Configuration is via env vars at deploy time. Modal re-imports this file inside
-the container, where your shell's variables do not exist, so the two the server
-needs (``MODEL_NAME``, ``API_KEY``) are passed along explicitly below:
+the container, where your shell's variables do not exist, so those the server
+needs (``MODEL_NAME``, ``GPU``, ``API_KEY``) are passed along explicitly below:
 
 * ``MODEL_NAME``         — HF repo id (default ``Qwen/Qwen2.5-7B-Instruct``).
 * ``GPU``                — Modal GPU spec (default ``H100``; try ``A10G`` for
@@ -19,7 +19,7 @@ needs (``MODEL_NAME``, ``API_KEY``) are passed along explicitly below:
 * ``MAX_CONTAINERS``     — autoscale ceiling (default ``1``).
 * ``API_KEY``            — bearer token clients must send. Required: the
                            endpoint is on the public internet.
-* ``VLLM_VERSION``       — pin (default ``0.7.0``).
+* ``VLLM_VERSION``       — pin (default ``0.35.0``).
 
 Once deployed, Modal prints a URL like
 ``https://<workspace>--dspy-sme-vllm-serve.modal.run``.
@@ -53,10 +53,12 @@ except ImportError as exc:  # pragma: no cover - script-time only
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "Qwen/Qwen2.5-7B-Instruct")
 GPU = os.environ.get("GPU", "H100")
+# "H100:2" is two GPUs. vLLM uses only one unless told to split the model.
+GPU_COUNT = int(GPU.partition(":")[2] or 1)
 MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "0"))
 MAX_CONTAINERS = int(os.environ.get("MAX_CONTAINERS", "1"))
 API_KEY = os.environ.get("API_KEY", "")
-VLLM_VERSION = os.environ.get("VLLM_VERSION", "0.7.0")
+VLLM_VERSION = os.environ.get("VLLM_VERSION", "0.35.0")
 VLLM_PORT = 8000
 TIMEOUT_S = 30 * 60
 
@@ -74,10 +76,8 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install(
         f"vllm=={VLLM_VERSION}",
-        "huggingface_hub[hf_transfer]>=0.27",
-        "fastapi>=0.115",
     )
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "MODEL_NAME": MODEL_NAME})
+    .env({"MODEL_NAME": MODEL_NAME, "GPU": GPU})
 )
 
 
@@ -102,10 +102,8 @@ def serve() -> None:
     # Binding 0.0.0.0 inside the Modal container is required — Modal handles
     # the public TLS surface in front of us. noqa: S104.
     cmd = [
-        "python",
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
+        "vllm",
+        "serve",
         MODEL_NAME,
         "--host",
         "0.0.0.0",  # noqa: S104 - container-internal; Modal proxies TLS
@@ -118,6 +116,8 @@ def serve() -> None:
         # Sensible defaults; override at deploy time by editing this file.
         "--dtype",
         "auto",
+        "--tensor-parallel-size",
+        str(GPU_COUNT),
         "--gpu-memory-utilization",
         "0.9",
         "--max-model-len",

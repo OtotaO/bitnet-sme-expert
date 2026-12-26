@@ -217,3 +217,38 @@ def test_typed_ops_response_models_construct() -> None:
     HealthCheckResponse(version="1.0").model_dump_json()
     LivenessResponse(service="x").model_dump_json()
     ReadinessResponse(status="ok").model_dump_json()
+
+
+def test_sandbox_does_not_wait_for_a_process_that_will_not_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The time limit used to end with the answer, before an unbounded shutdown."""
+    import subprocess
+    import sys
+
+    import dspy
+
+    from app.dspy_modules.code_module import _python_exec
+
+    class Lingering:
+        def __enter__(self) -> Lingering:
+            self.deno_process = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.deno_process.wait(timeout=5)  # DSPy waits here without a timeout
+
+        def __call__(self, _code: str) -> str:
+            return "42"
+
+    monkeypatch.setattr(dspy, "PythonInterpreter", Lingering)
+    assert _python_exec("print(42)") == "42"
+
+
+def test_every_registered_expert_class_is_created() -> None:
+    """The guide says registering is enough; three domains were hard-coded."""
+    import inspect
+
+    from app import bootstrap
+
+    assert "service._expert_classes" in inspect.getsource(bootstrap.register_experts)

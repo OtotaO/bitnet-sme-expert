@@ -62,7 +62,6 @@ dependencies = [
 
   # Security floor for a transitive dep (pulled via pyjwt[crypto]).
   # Pins past PYSEC-2026-3552 (fixed in 50.0.0); not imported directly.
-  # This is what has failed the weekly Security Scans run since 2026-08-10.
   "cryptography>=50.0.0",
 ]
 
@@ -87,10 +86,8 @@ rag = [
   # Embedded vector + FTS store. Multivector + native hybrid + ColBERT reranker.
   "lancedb>=0.17",
   "pyarrow>=18.0",
-  # BGE-M3 (dense + sparse + multi-vec) and BGE-Reranker-v2-m3 cross-encoder.
-  # Both are pulled via huggingface on first use; no extra registry config.
-  "FlagEmbedding>=1.3",
-  "sentence-transformers>=3.3",
+  # Runs BGE-M3 and the BGE-Reranker-v2-m3 cross-encoder, downloaded on first use.
+  "sentence-transformers>=5.0",
   "torch>=2.5",
 ]
 dev = [
@@ -184,7 +181,7 @@ disallow_untyped_defs = false
 [[tool.mypy.overrides]]
 module = [
   "sympy.*", "slowapi.*", "prometheus_client.*", "dspy.*", "mlflow.*", "datasets.*",
-  "FlagEmbedding.*", "lancedb.*", "pyarrow.*", "unsloth.*", "trl.*", "limits.*",
+  "lancedb.*", "pyarrow.*", "unsloth.*", "trl.*", "limits.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"

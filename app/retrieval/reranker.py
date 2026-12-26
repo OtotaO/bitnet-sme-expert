@@ -8,6 +8,7 @@ top-k≈30. Lazy-imported so the rest of the app doesn't pull torch at startup.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
@@ -16,6 +17,9 @@ from .base import Document
 logger = logging.getLogger(__name__)
 
 DEFAULT_RERANKER = "BAAI/bge-reranker-v2-m3"
+# Query plus passage, in tokens. Chunks are ~800 characters, so this is ample, and it
+# bounds the cost of one oversized chunk.
+MAX_PAIR_TOKENS = 512
 
 
 @runtime_checkable
@@ -30,24 +34,24 @@ class BGEReranker:
         self.model_name = model_name
         self.device = device
         self._model: Any = None
+        self._load_lock = threading.Lock()
 
     def _ensure_model(self) -> Any:
-        if self._model is None:
-            from FlagEmbedding import FlagReranker
+        with self._load_lock:  # questions run in threads; load the weights once
+            if self._model is None:
+                from sentence_transformers import CrossEncoder
 
-            logger.info("rag.reranker.load", extra={"model": self.model_name})
-            self._model = FlagReranker(self.model_name, use_fp16=True, device=self.device)
+                logger.info("rag.reranker.load", extra={"model": self.model_name})
+                self._model = CrossEncoder(
+                    self.model_name, device=self.device, max_length=MAX_PAIR_TOKENS
+                )
         return self._model
 
     def rerank(self, query: str, docs: Sequence[Document], top_k: int = 5) -> list[Document]:
         if not docs:
             return []
         model = self._ensure_model()
-        pairs = [[query, d.text] for d in docs]
-        scores = model.compute_score(pairs)
-        # FlagReranker returns float for a single pair, list[float] for many.
-        if isinstance(scores, float):
-            scores = [scores]
+        scores = model.predict([(query, d.text) for d in docs], show_progress_bar=False)
         scored = sorted(zip(docs, scores, strict=True), key=lambda pair: pair[1], reverse=True)
         return [
             Document(text=d.text, score=float(s), source=d.source, metadata=d.metadata)

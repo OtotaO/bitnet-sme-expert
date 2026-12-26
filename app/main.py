@@ -190,7 +190,13 @@ def _check_redis() -> dict[str, Any]:
 def _check_experts() -> dict[str, Any]:
     if expert_service is None:
         return {"status": "error", "reason": "service not initialized"}
-    return {"status": "ok", "count": len(expert_service._experts)}
+    experts = expert_service._experts.values()
+    failed = sorted(e.name for e in experts if not e.initialized)
+    count = len(experts) - len(failed)
+    report: dict[str, Any] = {"status": "ok" if count else "error", "count": count}
+    if failed:
+        report["failed"] = failed
+    return report
 
 
 @app.get("/", include_in_schema=False, response_model=RootInfoResponse)

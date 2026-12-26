@@ -43,7 +43,7 @@ ENV PATH="/opt/venv/bin:/home/appuser/.deno/bin:$PATH" \
     PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends curl unzip \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 appuser \
     && useradd --uid 1000 --gid appuser --shell /bin/bash --create-home appuser
@@ -64,10 +64,11 @@ RUN if [ "$INSTALL_DENO" = "1" ]; then \
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD curl -fsS http://localhost:8000/health/live || exit 1
+    CMD curl -fsS "http://localhost:${PORT:-8000}/health/live" || exit 1
 
-# The metrics directory must exist and be empty before the workers start.
-CMD ["sh", "-c", "rm -rf \"$PROMETHEUS_MULTIPROC_DIR\" && mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers \"${WORKERS:-4}\""]
+# The metrics directory must be empty before the workers start. HOST is not read here:
+# a loopback address would make the published port unreachable.
+CMD ["sh", "-c", "rm -rf \"$PROMETHEUS_MULTIPROC_DIR\" && mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers \"${WORKERS:-4}\""]
 
 # ---------------------------------------------------------------------------
 # Stage 3: development image (includes dev deps + hot reload)

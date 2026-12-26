@@ -49,7 +49,7 @@ RAG_ENABLED=1 RAG_INDEX_PATH=rag/index make dev
 ```
 
 `make rag-up` is `make rag-install` + `make rag-index`. It installs the
-`[rag]` extra (lancedb + FlagEmbedding + torch + sentence-transformers) and
+`[rag]` extra (lancedb + sentence-transformers + torch) and
 builds the LanceDB index from the bundled corpus. Once running, the
 GeneralExpert can answer questions about the project itself — DSPy basics,
 the specialization thesis, BitNet, env knobs, the RAG architecture — with
@@ -132,9 +132,9 @@ today were native hybrid + native multivector + the ColBERT upgrade path.
 The factory in `app/retrieval/factory.py` catches build errors (missing
 extra, missing index) at startup and returns `None`, and `GeneralProgram` then
 uses plain `ChainOfThought`. The embedding and reranking models load on first
-use; if that or a search fails, the model is told retrieval failed and answers
-without it. Logs surface `rag.retriever.build_failed` so the operator can fix the
-underlying issue without an outage.
+use. If the reranker fails, the fused order is used as is; if a search fails, the
+model is told so and answers without it. Watch the logs for
+`rag.retriever.build_failed`, `rag.rerank.failed` and `rag.search.failed`.
 
 ## Re-indexing
 

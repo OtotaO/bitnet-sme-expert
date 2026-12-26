@@ -68,10 +68,10 @@ def test_wilson_interval_saturated_and_empty() -> None:
 def test_pin_temperature_sets_all_roles(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
-    for role in run_eval._ALL_ROLES:
+    for role in run_eval.ROLES:
         monkeypatch.delenv(f"DSPY_LM_{role.upper()}_TEMPERATURE", raising=False)
     run_eval._pin_temperature(0.0)
-    assert all(os.environ[f"DSPY_LM_{r.upper()}_TEMPERATURE"] == "0.0" for r in run_eval._ALL_ROLES)
+    assert all(os.environ[f"DSPY_LM_{r.upper()}_TEMPERATURE"] == "0.0" for r in run_eval.ROLES)
 
 
 def test_build_selects_dataset_per_grader() -> None:
@@ -142,15 +142,12 @@ def test_compiled_flag_scores_the_compiled_program(
 
     scored: list[Program] = []
 
-    class FakeEvaluate:
-        def __init__(self, **_: object) -> None: ...
-
-        def __call__(self, program: Program, **_: object) -> object:
-            scored.append(program)
-            return type("Result", (), {"score": 100.0, "results": []})()
+    def record(program: Program, *_: object) -> list[object]:
+        scored.append(program)
+        return []
 
     monkeypatch.setattr(run_eval, "COMPILED_DIR", tmp_path)
-    monkeypatch.setattr(dspy, "Evaluate", FakeEvaluate)
+    monkeypatch.setattr(run_eval, "evaluate_items", record)
     monkeypatch.setattr(
         run_eval, "_build", lambda *_: (Program(), [object()], lambda *_: True, "sympy", "math")
     )
@@ -179,3 +176,55 @@ def test_receipt_table_is_not_stale_just_because_a_day_passed(tmp_path: Path) ->
 
     (data / "math-x.json").write_text('{"domain": "math", "baseline": 0.7}')
     assert receipts.main(args) == 1
+
+
+def _items(n: int) -> list[object]:
+    import dspy
+
+    return [dspy.Example(question=str(i)).with_inputs("question") for i in range(n)]
+
+
+def test_one_unanswered_item_fails_the_run() -> None:
+    """Up to nine provider errors used to be scored as wrong answers."""
+    import dspy
+
+    def program(question: str) -> dspy.Prediction:
+        if question == "3":
+            raise TimeoutError("provider down")
+        return dspy.Prediction(answer="ok")
+
+    with pytest.raises(TimeoutError, match="provider down"):
+        run_eval.evaluate_items(program, _items(5), lambda *_: 1.0)
+
+    def judge_down(*_: object) -> float:
+        raise ConnectionError("judge down")
+
+    with pytest.raises(ConnectionError, match="judge down"):
+        run_eval.evaluate_items(lambda **_: dspy.Prediction(), _items(2), judge_down)
+
+
+def test_unparseable_output_is_a_wrong_answer_not_an_outage() -> None:
+    import dspy
+    from dspy.utils.exceptions import AdapterParseError
+
+    def program(question: str) -> dspy.Prediction:
+        if question == "0":
+            raise AdapterParseError(
+                "ChatAdapter", dspy.Signature("question -> answer"), "gibberish"
+            )
+        return dspy.Prediction(answer="ok")
+
+    scored = run_eval.evaluate_items(
+        program, _items(3), lambda _ex, pred: float(getattr(pred, "answer", "") == "ok")
+    )
+    assert [score for _example, score in scored] == [0.0, 1.0, 1.0]
+
+
+def test_eval_never_uses_a_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import llm
+
+    monkeypatch.setenv("DSPY_LM_MATH_FALLBACKS", "openai/stronger")
+    for role in run_eval.ROLES:
+        monkeypatch.setenv(f"DSPY_LM_{role.upper()}_FALLBACKS", "openai/stronger")
+    run_eval.disable_fallbacks()
+    assert all(llm._resolve_spec(role).fallbacks == () for role in run_eval.ROLES)

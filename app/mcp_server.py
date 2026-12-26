@@ -12,25 +12,32 @@ HTTP for remote clients:
     uv run dspy-sme-mcp                                # stdio
     uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 
-Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
+Requires the ``[mcp]`` extra: ``uv sync --inexact --extra mcp``.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.schemas.base import ExpertDomain
 from app.schemas.request import MAX_QUESTION_LEN
 from app.services.expert_service import ExpertService
 
+logger = logging.getLogger(__name__)
+
 mcp = FastMCP("dspy-sme-expert")
 
 _LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 
 _service: ExpertService | None = None
+# Hosts often send several calls at once right after connecting.
+_service_lock = asyncio.Lock()
 
 # Valid domain strings for the ``domain`` argument, surfaced in error messages.
 _DOMAINS = tuple(d.value for d in ExpertDomain)
@@ -39,10 +46,11 @@ _DOMAINS = tuple(d.value for d in ExpertDomain)
 async def _get_service() -> ExpertService:
     """Build the expert service once, lazily, on first tool call."""
     global _service  # noqa: PLW0603 — lazy module-level singleton
-    if _service is None:
-        from app.bootstrap import build_expert_service
+    async with _service_lock:
+        if _service is None:
+            from app.bootstrap import build_expert_service
 
-        _service = await build_expert_service()
+            _service = await build_expert_service()
     return _service
 
 
@@ -65,10 +73,13 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
         expert, _domain, _confidence = await service.select_expert(
             question, ExpertDomain(domain) if domain is not None else None
         )
+        result = await expert.generate(question, context={})
     except LookupError:
         return "No experts are available."
-
-    result = await expert.generate(question, context={})
+    except Exception as exc:
+        # Provider messages can quote keys, endpoints and prompts: log, don't send.
+        logger.exception("mcp.ask_expert.failed")
+        raise ToolError(f"The expert failed ({type(exc).__name__}).") from None
     return str(result.get("response", ""))
 
 

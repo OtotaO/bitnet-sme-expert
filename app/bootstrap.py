@@ -49,7 +49,7 @@ async def register_experts(service: ExpertService) -> None:
         },
     )
 
-    for domain in (ExpertDomain.MATH, ExpertDomain.CODE, ExpertDomain.GENERAL):
+    for domain in list(service._expert_classes):
         await service.create_expert(domain)
 
     logger.info("experts.registered", extra={"count": len(service._experts)})

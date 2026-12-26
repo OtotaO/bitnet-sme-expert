@@ -82,7 +82,8 @@ class GeneralProgram(dspy.Module):
         try:
             docs = list(self.retriever.search(query, k=5))
         except Exception as exc:
-            return f"[retrieval error] {type(exc).__name__}: {exc}"
+            logger.exception("rag.search.failed")
+            return f"[retrieval error] {type(exc).__name__}"
         if not docs:
             return "[no results]"
         collected = _retrieved.get()

@@ -25,6 +25,7 @@ It only ever runs when a caller asks for it explicitly (``run_eval.py
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import functools
 import os
@@ -126,11 +127,14 @@ _FENCED_BLOCK = re.compile(r"```[ \t]*[\w+#.-]*[ \t]*\n(.*?)(?:\n```|```|\Z)", r
 
 
 def extract_code(text: str) -> str:
-    """The code to grade: the first fenced block if there is one, else the text.
+    """The code to grade: the text itself if it is Python, else its first fenced block.
 
-    Later blocks are usually usage examples, so the first is the safest reading
+    Code that parses is graded whole, because a docstring may contain a fence. Later blocks are usually usage examples, so the first is the safest reading
     of "the solution" when a model adds prose or several blocks.
     """
+    with contextlib.suppress(SyntaxError, ValueError):
+        ast.parse(text)
+        return text
     match = _FENCED_BLOCK.search(text)
     return match.group(1) if match else text
 

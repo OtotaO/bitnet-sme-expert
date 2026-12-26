@@ -27,11 +27,11 @@ sys.path.insert(0, str(ROOT))
 import dspy
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
-from app.llm import configure_dspy, get_lm
-from scripts.run_eval import wilson_interval
+from app.llm import ROLES, configure_dspy, get_lm, sampling
+from scripts.run_eval import disable_fallbacks, evaluate_items, wilson_interval
 from tests.eval.exec import code_exec_metric
 from tests.eval.loader import load_split
-from tests.eval.test_eval import code_metric, general_metric, math_metric, to_fraction
+from tests.eval.test_eval import code_metric, general_metric, math_metric
 
 COMPILED_DIR = ROOT / "compiled"
 COMPILED_DIR.mkdir(exist_ok=True)
@@ -53,8 +53,8 @@ DOMAINS: dict[str, dict] = {
 
 
 def _baseline(program: dspy.Module, devset: list[dspy.Example], metric) -> float:
-    evaluator = dspy.Evaluate(devset=devset, num_threads=4, display_progress=True)
-    return to_fraction(evaluator(program, metric=metric))
+    scored = evaluate_items(program, devset, metric)
+    return sum(score for _example, score in scored) / len(scored)
 
 
 def _optimize_miprov2(program, devset, metric, auto: str):
@@ -64,12 +64,12 @@ def _optimize_miprov2(program, devset, metric, auto: str):
     return optimizer.compile(program, trainset=devset)
 
 
-def _optimize_gepa(program, devset, metric, auto: str, reflection_lm: str):
+def _optimize_gepa(program, devset, metric, auto: str, reflection_lm: dspy.LM):
     from dspy.teleprompt import GEPA
 
     optimizer = GEPA(
         metric=metric,
-        reflection_lm=dspy.LM(reflection_lm, max_tokens=2048),
+        reflection_lm=reflection_lm,
         auto=auto,
     )
     return optimizer.compile(program, trainset=devset)
@@ -89,8 +89,9 @@ def main() -> int:
 
     # Pin temperature=0 to take most sampling noise out of the baseline-vs-compiled
     # delta. It does not make hosted models deterministic, hence the intervals below. Honored by app/llm.py:_resolve_spec.
-    for role in ("router", "math", "code", "general"):
+    for role in ROLES:
         os.environ.setdefault(f"DSPY_LM_{role.upper()}_TEMPERATURE", "0.0")
+    disable_fallbacks()
 
     configure_dspy(enable_mlflow=False)
     spec = DOMAINS[args.domain]
@@ -112,6 +113,11 @@ def main() -> int:
     lm = get_lm(role)
     print(f"LM ({role} role): {getattr(lm, 'model', 'unknown')}")
 
+    # Built before the baseline is paid for, so a bad model name fails first.
+    reflection_lm = dspy.LM(
+        args.reflection_lm, **sampling(args.reflection_lm, max_tokens=16_000, temperature=1.0)
+    )
+
     baseline_program = program_cls()
     with dspy.context(lm=lm):
         baseline_score = _baseline(baseline_program, holdout, metric)
@@ -120,9 +126,7 @@ def main() -> int:
         if args.optimizer == "miprov2":
             compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
         else:
-            compiled = _optimize_gepa(
-                baseline_program, trainset, metric, args.auto, args.reflection_lm
-            )
+            compiled = _optimize_gepa(baseline_program, trainset, metric, args.auto, reflection_lm)
 
         optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")

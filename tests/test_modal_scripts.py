@@ -54,6 +54,18 @@ def test_modal_serve_honors_gpu_override(monkeypatch: pytest.MonkeyPatch) -> Non
     sys.modules.pop("modal_serve", None)
     mod = _load("modal_serve")
     assert mod.GPU == "A10G"
+    assert mod.GPU_COUNT == 1
+
+
+def test_modal_serve_uses_every_gpu_it_pays_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GPU", "H100:2")
+    monkeypatch.setenv("API_KEY", "test-key")
+    mod = _load("modal_serve")
+    commands: list[list[str]] = []
+    monkeypatch.setattr("subprocess.Popen", commands.append)
+    mod.serve.local()
+    (command,) = commands
+    assert command[command.index("--tensor-parallel-size") + 1] == "2"
 
 
 def test_modal_finetune_has_train_function() -> None:
@@ -84,4 +96,6 @@ def test_modal_scripts_documented_in_env_example() -> None:
     with open(env_path, encoding="utf-8") as f:
         content = f.read()
     assert "modal" in content.lower(), "Modal substrate must be documented in .env.example"
-    assert "huggingface/auto/" in content, "HF Inference Providers usage must be documented"
+    assert "=huggingface/" in content, "HF Inference Providers usage must be documented"
+    # LiteLLM reads a first segment as a provider name, and none is called "auto".
+    assert "huggingface/auto/" not in content

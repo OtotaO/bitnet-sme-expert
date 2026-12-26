@@ -13,15 +13,21 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`app/dspy_modules/safe_math.py`), and sympy runs in worker processes that have
   time, memory and output limits and are killed when they exceed them. Versions up
   to and including 3.1.0 are affected.
+- **A short arithmetic question could freeze the server.** `(99999999^5000+1)^(1/2)`
+  took the no-LM fast path, which ran sympy in the API process and blocked every
+  other request. It now runs in the same killable workers.
 - Known-vulnerable locked dependencies upgraded, including starlette, aiohttp,
   pyjwt, litellm, urllib3 and mcp. The security job had been auditing a fresh
   resolve instead of `uv.lock`, so it missed them. Four advisories in orjson and
-  pillow have no fix; `security.yml` records why they do not apply here.
+  pillow have no fix; `scripts/security_audit.sh` records why they do not apply
+  here. The audit now runs in `ci.yml` on every PR: GitHub had disabled
+  `security.yml` for inactivity, which stopped its PR runs too.
 - `scripts/modal_serve.py` never passed `MODEL_NAME` and `API_KEY` into the
   container, so every deployment served the default model with the key
   `local-dev`. **If you deployed it, redeploy.** `API_KEY` is now required.
 - Error responses no longer include exception text,
   submitted input, or database driver messages, and query strings are not logged.
+- The MCP server no longer returns provider exception text.
 - docker-compose publishes its databases on loopback only.
 
 ### Breaking
@@ -43,10 +49,16 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   limit.
 - `/metrics` totals across workers (`PROMETHEUS_MULTIPROC_DIR`, set in the image).
 - `CODE_SANDBOX_TIMEOUT_S`: sandboxed snippets that never return are killed.
+- The math tools accept Greek and other Unicode symbols, `max`/`min`/`pow`,
+  inequalities and special functions, so they can read back their own results.
+- OpenAI reasoning models (`openai/gpt-5`, o-series) can serve any role, be evaluated
+  and act as GEPA's reflection model. DSPy rejected the settings we passed them.
+- The production image honors `PORT`; `make dev` and `make run` honor `.env`.
 - `run_eval.py --compiled` scores a compiled program. The documented command for
   that scored the uncompiled one.
 - Receipts carry their date and 95% intervals. `optimize.py --auto` applies to GEPA.
-- CI starts the built image and queries it; `mypy app` is clean and blocking.
+- CI starts the built image and queries it, and runs code in the Deno sandbox
+  variant; `mypy app` is clean and blocking.
 
 ### Fixed
 - `DATABASE_URL` in `.env` was ignored, and the documented `postgresql+asyncpg://`
@@ -55,6 +67,23 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `LOG_FORMAT=text` now takes effect.
 - RAG: the hybrid query raised on every call, `sources` was never filled, and a
   missing index failed each question instead of disabling retrieval at startup.
+  Reranking failed on every query because FlagEmbedding calls an API transformers 5
+  removed. Both models now run on sentence-transformers and FlagEmbedding is gone; a
+  failing reranker leaves the fused order in place. `build_rag_index.py` honors the
+  `RAG_*` settings.
+- Evals and optimizer runs fail if any item could not be answered. Up to nine
+  provider errors were scored as wrong answers. They also ignore fallback models,
+  whose answers would have been recorded under the primary's name.
+- `modal_serve.py` pinned a vLLM release that no longer starts with the libraries it
+  resolves, and used one GPU of `H100:2`. Now vLLM 0.35.0 and every GPU.
+- `bitnet_setup.sh` never downloaded the model and passed upstream a model name it
+  rejects.
+- The documented `huggingface/auto/<org>/<model>` strings do not work in LiteLLM; use
+  `huggingface/<org>/<model>`.
+- Fallback models with `@` in their name (`vertex_ai/...@20250514`) were cut in two.
+- The image failed to build with `INSTALL_DENO=1`, and answered 500 to everything if
+  its command was overridden.
+- `/health/ready` counted experts that had failed to start.
 - An expert whose compiled program fails to load is rebuilt instead of being left
   half-loaded, and one failing expert no longer hides its error.
 - Fine-tuning works with current TRL (`processing_class`).
@@ -70,7 +99,7 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Derivative and series orders above 8 are refused before sympy runs.
 
 ### Removed
-- Unused dependencies: structlog, passlib, tenacity, aiosqlite, asyncpg,
+- Unused dependencies: FlagEmbedding, structlog, passlib, tenacity, aiosqlite, asyncpg,
   python-multipart, respx.
 - `docs/coverage-report.md`, an empty template nothing linked to.
 - The inert response cache (`app/utils/cache.py`, `POST /cache/clear`,
@@ -154,7 +183,7 @@ or lower-bound gating until a receipt is committed.
   BASE=... DATASET=... OUTPUT=...` runs it.
 - **HF Inference Providers support is config-only** — LiteLLM handles
   `huggingface/<provider>/<org>/<model>` natively, so a single `HF_TOKEN` +
-  `DSPY_LM_<ROLE>=huggingface/auto/...` is the full integration. Documented
+  `DSPY_LM_<ROLE>=huggingface/...` is the full integration. Documented
   in `.env.example`.
 - **Agentic Hybrid RAG for the GeneralExpert** (opt-in, behind `RAG_ENABLED=1`).
   When the env var is set, `GeneralProgram` switches from `dspy.ChainOfThought`

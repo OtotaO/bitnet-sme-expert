@@ -33,7 +33,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.api.endpoints.core import SSE_HEADERS
 from app.auth import require_query_access
@@ -239,13 +239,16 @@ async def chat_completions(
     assert question is not None
 
     cap = body.max_completion_tokens or body.max_tokens
-    query = QueryRequest(
-        question=question,
-        domain=MODELS[body.model],
-        max_tokens=None if cap is None else min(max(cap, MIN_TOKENS), MAX_TOKENS),
-        temperature=body.temperature,
-        top_p=body.top_p,
-    )
+    try:
+        query = QueryRequest(
+            question=question,
+            domain=MODELS[body.model],
+            max_tokens=None if cap is None else min(max(cap, MIN_TOKENS), MAX_TOKENS),
+            temperature=body.temperature,
+            top_p=body.top_p,
+        )
+    except ValidationError:  # e.g. half an emoji, from a client that cut a string
+        return openai_error(400, "The messages are not valid text.", "invalid_messages")
     try:
         expert, domain, _confidence = await expert_service.select_expert(question, query.domain)
     except LookupError as exc:

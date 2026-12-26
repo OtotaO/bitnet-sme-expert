@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -21,6 +22,28 @@ import dspy
 from .config import settings
 
 logger = logging.getLogger(__name__)
+
+
+# The models `dspy.LM` treats as OpenAI reasoning models (dspy/clients/lm.py). It
+# refuses to build one with another temperature or a max_tokens below 16,000.
+_REASONING_MODEL = re.compile(
+    r"^(?:o[1345](?:-(?:mini|nano|pro))?(?:-\d{4}-\d{2}-\d{2})?|gpt-5(?!-chat)(?:-.*)?)$"
+)
+
+
+def _is_reasoning(model: str) -> bool:
+    return bool(_REASONING_MODEL.match(model.strip().split("/")[-1].lower()))
+
+
+def sampling(model: str, *, max_tokens: int, temperature: float | None) -> dict[str, object]:
+    """``dspy.LM`` sampling arguments ``model`` accepts.
+
+    For a reasoning model the provider fixes the temperature, and ``max_tokens``
+    also pays for hidden reasoning, so values meant for a chat model are dropped.
+    """
+    if not _is_reasoning(model):
+        return {"max_tokens": max_tokens, "temperature": temperature}
+    return {"max_tokens": max_tokens if max_tokens >= 16_000 else None, "temperature": None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,10 +67,7 @@ class LMSpec:
     fallbacks: tuple[str, ...] = ()
 
     def build(self) -> dspy.LM:
-        kwargs: dict[str, object] = {
-            "max_tokens": self.max_tokens,
-            "temperature": self.temperature,
-        }
+        kwargs = sampling(self.model, max_tokens=self.max_tokens, temperature=self.temperature)
         if self.api_base:
             kwargs["api_base"] = self.api_base
         if self.api_key_env:
@@ -60,8 +80,18 @@ class LMSpec:
 
 
 def _fallback_entry(entry: str) -> dict[str, object]:
-    model, _, api_base = entry.partition("@")
-    return {"model": model.strip(), "api_base": api_base.strip() or None, "api_key": None}
+    """LiteLLM's form of one ``model`` or ``model@api_base`` entry."""
+    # Only a URL is an api_base: "@" is also part of model names, as in
+    # vertex_ai/claude-sonnet-4@20250514 and cloudflare/@cf/meta/llama-3.1-8b-instruct.
+    model, *base = re.split(r"@(?=https?://)", entry, maxsplit=1)
+    chain_entry: dict[str, object] = {
+        "model": model.strip(),
+        "api_base": base[0].strip() if base else None,
+        "api_key": None,
+    }
+    if _is_reasoning(model):  # it would reject the primary's temperature
+        chain_entry |= {"temperature": None, "max_tokens": None}
+    return chain_entry
 
 
 class FallbackLM(dspy.LM):
@@ -105,7 +135,7 @@ def _resolve_spec(role: str) -> LMSpec:
 
     The ``_TEMPERATURE`` / ``_MAX_TOKENS`` / ``_API_*`` overrides apply on their
     own too (against the default model), so e.g. eval/optimize can pin
-    ``DSPY_LM_<ROLE>_TEMPERATURE=0`` for reproducible runs without restating the
+    ``DSPY_LM_<ROLE>_TEMPERATURE=0`` for less noisy runs without restating the
     model. ``DSPY_LM_<ROLE>_FALLBACKS`` is a comma-separated chain of LiteLLM
     fallbacks (``model`` or ``model@api_base``) tried in order when the primary
     model errors.
@@ -126,6 +156,9 @@ def _resolve_spec(role: str) -> LMSpec:
         temperature=float(os.environ.get(f"DSPY_LM_{key}_TEMPERATURE", base.temperature)),
         fallbacks=fallbacks,
     )
+
+
+ROLES = tuple(_DEFAULT_SPECS)
 
 
 @lru_cache(maxsize=8)

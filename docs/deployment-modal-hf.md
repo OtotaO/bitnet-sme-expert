@@ -31,15 +31,15 @@ Cerebras, SambaNova, etc.) under a single OpenAI-compatible endpoint at
 `https://router.huggingface.co/v1`. One HF token, one bill, automatic routing
 to the fastest available provider per model.
 
-Add the model string `huggingface/auto/<org>/<model>` (or pin a provider:
+Add the model string `huggingface/<org>/<model>` (or pin a provider:
 `huggingface/together/meta-llama/Llama-3.3-70B-Instruct`) and you're done.
 
 ```bash
 export HF_TOKEN=hf_...
 # Point a role at Llama-3.3-70B via the auto-routed HF Inference Providers:
-export DSPY_LM_GENERAL="huggingface/auto/meta-llama/Llama-3.3-70B-Instruct"
-# Or pin :cheapest / :preferred:
-export DSPY_LM_CODE="huggingface/auto/Qwen/Qwen2.5-Coder-32B-Instruct:cheapest"
+export DSPY_LM_GENERAL="huggingface/meta-llama/Llama-3.3-70B-Instruct"
+# Or choose how the provider is picked, with :cheapest or :fastest:
+export DSPY_LM_CODE="huggingface/Qwen/Qwen2.5-Coder-32B-Instruct:cheapest"
 make dev
 ```
 
@@ -148,7 +148,7 @@ A realistic hybrid for a team with HF + Modal credits:
 
 ```bash
 # Router: small, cheap, fast.
-export DSPY_LM_ROUTER="huggingface/auto/meta-llama/Llama-3.2-3B-Instruct:fastest"
+export DSPY_LM_ROUTER="huggingface/meta-llama/Llama-3.2-3B-Instruct:fastest"
 
 # Math: BitNet local with sympy fast-path. Bounded vocabulary; specialization wins.
 export DSPY_LM_MATH="openai/bitnet"

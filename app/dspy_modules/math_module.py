@@ -20,7 +20,7 @@ from typing import Any
 import dspy
 
 from .math_worker import pool
-from .safe_math import MAX_EXPR_LEN, exact_text, parse_expression, reject_reason
+from .safe_math import MAX_EXPR_LEN, reject_reason
 from .signatures import SolveMathProblem
 
 logger = logging.getLogger(__name__)
@@ -133,19 +133,17 @@ _ARITHMETIC_ONLY = re.compile(r"^[\d\s+\-*/().^]+$")
 def _eval_arithmetic(candidate: str) -> str | None:
     """Exact value of a digits-and-operators expression, or ``None``.
 
-    Runs in-process: the text can contain no names or calls, and
-    ``reject_reason`` bounds the size of every power, so the work is small by
-    construction. ``1/2 + 1/3`` is ``5/6``, not ``0.8333…``.
+    Runs in a worker like every tool. Digits and operators alone can still keep
+    sympy busy for minutes (``(99999999^5000+1)^(1/2)`` tries to factor a
+    40,000-digit number), and in this process that would hold the interpreter lock
+    and freeze every endpoint. ``1/2 + 1/3`` is ``5/6``, not ``0.8333…``.
     """
     if reject_reason(candidate) is not None:
         return None
-    try:
-        result = parse_expression(candidate)
-        # 1/0 is sympy's ``zoo``; that deserves an explanation, not a symbol.
-        return exact_text(result) if getattr(result, "is_finite", False) else None
-    except Exception:  # not an expression after all ("1..2", "7 8"), or unprintable
-        logger.debug("math.fast_path.skipped", exc_info=True)
-        return None
+    reply = pool.run("arithmetic", expression=candidate)
+    if "ok" not in reply:  # not an expression after all ("7 8"), or too expensive
+        logger.debug("math.fast_path.skipped", extra={"reply": reply})
+    return reply.get("ok")
 
 
 def _try_fast_path(question: str) -> str | None:

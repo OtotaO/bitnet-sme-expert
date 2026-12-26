@@ -56,7 +56,7 @@ Modal-hosted base or BitNet.
 ```mermaid
 graph TB
     A[Client] --> B[FastAPI<br/>app.main]
-    B --> C[Auth + Logging + Rate-limit<br/>middleware]
+    B --> C[Route: auth + rate limit<br/>per-route dependencies]
     C --> D[ExpertService]
     D --> E[RouterProgram<br/>dspy.ChainOfThought]
     E --> F{domain}
@@ -282,7 +282,7 @@ The 30-second version:
 
 ```bash
 export HF_TOKEN=hf_...
-export DSPY_LM_GENERAL="huggingface/auto/meta-llama/Llama-3.3-70B-Instruct"
+export DSPY_LM_GENERAL="huggingface/meta-llama/Llama-3.3-70B-Instruct"
 ```
 
 **Modal-hosted vLLM** — specific HF base on a specific GPU, scales to zero:
@@ -436,7 +436,7 @@ them. Built on the official `mcp` SDK; install the extra and run over stdio, or
 over streamable HTTP for remote clients:
 
 ```bash
-uv sync --extra mcp
+uv sync --inexact --extra mcp
 uv run dspy-sme-mcp                                # stdio (local hosts)
 uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 ```

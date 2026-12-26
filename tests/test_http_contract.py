@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import dspy
 import litellm
@@ -225,3 +229,34 @@ def test_log_formats(json_format: bool, capsys: pytest.CaptureFixture[str]) -> N
     else:
         assert line.endswith("INFO t [-] hello")
         assert RequestIdFilter().filter(logging.makeLogRecord({}))
+
+
+def test_half_an_emoji_is_a_client_error(client: TestClient) -> None:
+    body = r'{"model": "sme-math", "messages": [{"role": "user", "content": "hi \ud83d"}]}'
+    response = client.post(
+        "/v1/chat/completions", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_readiness_counts_only_experts_that_started(
+    client: TestClient, service: ExpertService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    experts = list(service._experts.values())
+    monkeypatch.setattr(experts[0], "initialized", False)
+    report = main._check_experts()
+    assert (report["status"], report["count"]) == ("ok", len(experts) - 1)
+    assert report["failed"] == [experts[0].name]
+    for expert in experts:
+        monkeypatch.setattr(expert, "initialized", False)
+    assert client.get("/health/ready").status_code == 503
+
+
+@pytest.mark.parametrize("value", ["", "missing/dir"])
+def test_metrics_directory_is_created_or_ignored(tmp_path: Path, value: str) -> None:
+    """A missing one made every request a 500 when the image's CMD was overridden."""
+    env = {**os.environ, "PROMETHEUS_MULTIPROC_DIR": str(tmp_path / value) if value else ""}
+    probe = "import app; from prometheus_client import Counter; Counter('c', 'c').inc()"
+    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=60)
+    assert not value or list((tmp_path / value).iterdir())

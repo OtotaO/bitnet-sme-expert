@@ -8,7 +8,7 @@ MODEL_FILE="${BITNET_MODEL_FILE:-ggml-model-i2_s.gguf}"
 HOST="${BITNET_HOST:-127.0.0.1}"
 PORT="${BITNET_PORT:-8080}"
 
-MODEL_PATH="$BITNET_DIR/models/$(basename "$MODEL_REPO")/$MODEL_FILE"
+MODEL_PATH="$BITNET_DIR/models/$(basename "$MODEL_REPO" -gguf)/$MODEL_FILE"
 SERVER="$BITNET_DIR/build/bin/llama-server"
 
 if [ ! -x "$SERVER" ]; then

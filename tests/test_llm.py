@@ -110,3 +110,39 @@ def test_with_overrides_copies_and_leaves_the_cached_lm_alone() -> None:
 
 def test_judge_role_is_deterministic_by_default() -> None:
     assert llm._resolve_spec("judge").temperature == 0.0
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-5", "openai/gpt-5-mini", "openai/o3"])
+def test_reasoning_models_can_serve_a_role(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    """DSPy refuses to build one with a chat model's sampling, which stopped startup."""
+    monkeypatch.setenv("DSPY_LM_GENERAL", model)
+    monkeypatch.setenv("DSPY_LM_GENERAL_TEMPERATURE", "0.0")
+    lm = llm.get_lm("general")
+    assert lm.kwargs["temperature"] is None
+    assert lm.kwargs["max_completion_tokens"] is None
+    assert llm._fallback_entry(model)["temperature"] is None
+
+
+def test_chat_models_keep_their_sampling() -> None:
+    assert llm.sampling("openai/gpt-5-chat", max_tokens=64, temperature=0.0) == {
+        "max_tokens": 64,
+        "temperature": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["vertex_ai/claude-sonnet-4@20250514", "cloudflare/@cf/meta/llama-3.1-8b-instruct"],
+)
+def test_an_at_sign_in_a_model_name_is_not_an_endpoint(model: str) -> None:
+    assert llm._fallback_entry(model)["model"] == model
+    assert llm._fallback_entry(model)["api_base"] is None
+    with_base = llm._fallback_entry(f"{model}@https://h/v1")
+    assert (with_base["model"], with_base["api_base"]) == (model, "https://h/v1")
+
+
+def test_documented_huggingface_model_strings_reach_the_router() -> None:
+    from litellm.llms.huggingface.chat.transformation import HuggingFaceChatConfig
+
+    url = HuggingFaceChatConfig().get_complete_url(None, "k", "Qwen/Qwen2.5-7B:cheapest", {}, {})
+    assert url == "https://router.huggingface.co/v1/chat/completions"

@@ -54,10 +54,9 @@ image = (
         "peft>=0.13",
         "accelerate>=1.0",
         "datasets>=3.0",
-        "huggingface_hub[hf_transfer]>=0.27",
+        "huggingface_hub>=0.27",
         "torch>=2.5",
     )
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
 )
 
 

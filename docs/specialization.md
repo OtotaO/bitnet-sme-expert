@@ -182,7 +182,14 @@ A worked example for the `MathExpert` lane:
    the score from the JSON artifact (`eval-results.json`) the workflow uploads.
 
 3. **Bring up the BitNet server.** `./scripts/bitnet_setup.sh && ./scripts/bitnet_serve.sh`.
-   Re-run the workflow with `--field lm=openai/bitnet` — expect a drop.
+   Export the four variables from step 1 of [the three knobs](#the-three-knobs), then
+   score it from the same machine (GitHub's runners cannot reach your localhost):
+
+   ```bash
+   uv run python scripts/run_eval.py --domain math --lm openai/bitnet
+   ```
+
+   Expect a drop.
 
 4. **Compile with GEPA.** `make optimize-math-gepa`. The
    resulting `compiled/math.json` is auto-loaded next start. `compiled/` is

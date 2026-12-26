@@ -24,6 +24,7 @@ without importing the application.
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
 import json
 import math
@@ -249,6 +250,7 @@ class UnsupportedExpression(ValueError):
 
 _CONSTANTS: dict[str, Any] = {
     "pi": sympy.pi,
+    "π": sympy.pi,
     "E": sympy.E,
     "I": sympy.I,
     "oo": sympy.oo,
@@ -321,6 +323,29 @@ _FUNCTION_NAMES = [
     "bernoulli",
     "catalan",
     "LambertW",
+    # Special functions that integrate() and solve() return. The model feeds one
+    # tool's result into the next, so whatever a tool prints must parse again.
+    "Ei",
+    "Si",
+    "Ci",
+    "li",
+    "erfi",
+    "expint",
+    "fresnels",
+    "fresnelc",
+    "polylog",
+    "uppergamma",
+    "lowergamma",
+    "digamma",
+    "polygamma",
+    "besselj",
+    "bessely",
+    "besseli",
+    "besselk",
+    "And",
+    "Or",
+    "Not",
+    "N",
     "Heaviside",
     "DiracDelta",
     "Piecewise",
@@ -361,12 +386,14 @@ _FUNCTION_NAMES = [
     "solve",
 ]
 _FUNCTIONS: dict[str, Callable[..., Any]] = {name: getattr(sympy, name) for name in _FUNCTION_NAMES}
-_FUNCTIONS["abs"] = sympy.Abs
+_FUNCTIONS |= {"abs": sympy.Abs, "max": sympy.Max, "min": sympy.Min}
 
 # Functions whose integer argument sets the size of an integer result.
+# `binomial` is bounded separately; `prime` is slow for a large argument but its
+# result is small, so the worker's time limit is the right bound for it.
 _GROWING = {
-    "factorial", "factorial2", "binomial", "gamma", "fibonacci", "lucas",
-    "harmonic", "bernoulli", "catalan", "prime",
+    "factorial", "factorial2", "gamma", "fibonacci", "lucas",
+    "harmonic", "bernoulli", "catalan",
 }  # fmt: skip
 
 _COMPARISONS: dict[type[ast.AST], Callable[..., Any]] = {
@@ -390,25 +417,35 @@ _TRANSFORMATIONS = (
 # Names `auto_symbol` must leave alone (everything else becomes a Symbol call).
 _TOKEN_NAMES: dict[str, Any] = {**_CONSTANTS, **_FUNCTIONS}
 
-_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+_MAX_NAME_LEN = 32
+_DIRECTION = re.compile(r"\+-?|-")
 _NUMERIC_TEXT = re.compile(r"[0-9.]+(?:[eE][+-]?[0-9]{1,4})?")
+
+
+def _checked_name(name: str) -> str:
+    """``name`` if it is a plain identifier. Unicode letters (``θ``) are fine: neither
+    ``Symbol`` nor ``Function`` evaluates its argument."""
+    if len(name) > _MAX_NAME_LEN or name.startswith("_") or not name.isidentifier():
+        raise UnsupportedExpression(f"invalid name {name[:40]!r}")
+    return name
 
 
 def symbol(name: str) -> Any:
     """A sympy symbol from an untrusted name."""
-    if not _IDENTIFIER.fullmatch(name):
-        raise UnsupportedExpression(f"invalid symbol name {name[:40]!r}")
-    return sympy.Symbol(name)
+    return sympy.Symbol(_checked_name(name))
+
+
+def _text_argument(node: ast.AST) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    raise UnsupportedExpression("unsupported argument")
 
 
 def _string_argument(node: ast.AST, pattern: re.Pattern[str]) -> str:
-    if (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and pattern.fullmatch(node.value)
-    ):
-        return node.value
-    raise UnsupportedExpression("unexpected text in expression")
+    text = _text_argument(node)
+    if not pattern.fullmatch(text):
+        raise UnsupportedExpression(f"unexpected text {text[:40]!r}")
+    return text
 
 
 def _integer_bits(value: Any) -> int | None:
@@ -428,13 +465,30 @@ def _power(base: Any, exponent: Any) -> Any:
     return base**exponent
 
 
+_FUNCTIONS["pow"] = _TOKEN_NAMES["pow"] = _power
+
+
+def _check_growth(name: str, args: list[Any]) -> None:
+    """Refuse an integer function whose exact result would be enormous."""
+    if name == "binomial" and len(args) == 2 and all(a.is_Integer for a in args):
+        n, k = (abs(int(a)) for a in args)
+        if min(k, abs(n - k)) * max(1, n.bit_length()) > _MAX_POW_RESULT_BITS:
+            raise _Refused("result too large to compute")
+    if name in _GROWING:
+        for arg in args:
+            if getattr(arg, "is_number", False) and abs(arg) > MAX_LITERAL_EXPONENT:
+                raise _Refused(f"{name} argument exceeds {MAX_LITERAL_EXPONENT}")
+
+
 def _call(node: ast.Call) -> Any:
     # ``f(x)`` for an unknown ``f`` arrives as ``Function('f')(x)``.
     if isinstance(node.func, ast.Call):
         inner = node.func
         if isinstance(inner.func, ast.Name) and inner.func.id == "Function" and not node.keywords:
-            name = _string_argument(inner.args[0], _IDENTIFIER) if len(inner.args) == 1 else ""
-            if not name or hasattr(sympy, name):
+            name = _checked_name(_text_argument(inner.args[0])) if len(inner.args) == 1 else ""
+            # A known name we do not support must not come back as if it were an
+            # answer: `round(3.6)` is an error, not an undefined function.
+            if not name or hasattr(sympy, name) or hasattr(builtins, name):
                 raise UnsupportedExpression(f"unsupported function {name!r}")
             return sympy.Function(name)(*[_interpret(arg) for arg in node.args])
         raise UnsupportedExpression("unsupported call")
@@ -443,7 +497,7 @@ def _call(node: ast.Call) -> Any:
 
     name = node.func.id
     if name == "Symbol" and len(node.args) == 1 and not node.keywords:
-        return symbol(_string_argument(node.args[0], _IDENTIFIER))
+        return symbol(_text_argument(node.args[0]))
     if name == "Integer" and len(node.args) == 1 and not node.keywords:
         value = node.args[0]
         # `repeated_decimals` passes digits as text; `auto_number` as an int.
@@ -462,29 +516,35 @@ def _call(node: ast.Call) -> Any:
     kwargs: dict[str, Any] = {}
     for keyword in node.keywords:
         if name in ("limit", "Limit") and keyword.arg == "dir":
-            kwargs["dir"] = _string_argument(keyword.value, re.compile(r"\+-?|-"))
+            kwargs["dir"] = _string_argument(keyword.value, _DIRECTION)
         else:
             raise UnsupportedExpression("keyword arguments are not supported")
-    args = [_interpret(arg) for arg in node.args]
-    if name in _GROWING:
-        for arg in args:
-            if getattr(arg, "is_number", False) and abs(arg) > MAX_LITERAL_EXPONENT:
-                raise _Refused(f"{name} argument exceeds {MAX_LITERAL_EXPONENT}")
+    positional = list(node.args)
+    if name in ("limit", "Limit") and len(positional) == 4 and not kwargs:
+        kwargs["dir"] = _string_argument(positional.pop(), _DIRECTION)
+    args = [_interpret(arg) for arg in positional]
+    _check_growth(name, args)
     return function(*args, **kwargs)
 
 
 def _interpret(node: ast.AST) -> Any:  # noqa: PLR0911 - one branch per node type
     """Evaluate an allowlisted syntax tree. Unknown nodes are errors."""
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, int) and not isinstance(node.value, bool):
+        if isinstance(node.value, bool):  # the default branch of a Piecewise
+            return sympy.true if node.value else sympy.false
+        if isinstance(node.value, int):
             return sympy.Integer(node.value)
-        raise UnsupportedExpression("unexpected text in expression")
+        raise UnsupportedExpression("text is not supported in an expression")
     if isinstance(node, ast.Name):
         if node.id in _CONSTANTS:
             return _CONSTANTS[node.id]
         return symbol(node.id)  # a function name used as a variable, e.g. `beta`
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
         return _UNARY_OPS[type(node.op)](_interpret(node.operand))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd | ast.BitOr):
+        # How sympy prints the solution of an inequality: (-2 <= x) & (x <= 2).
+        combine = sympy.And if isinstance(node.op, ast.BitAnd) else sympy.Or
+        return combine(_interpret(node.left), _interpret(node.right))
     if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPS:
         left, right = _interpret(node.left), _interpret(node.right)
         if isinstance(node.op, ast.Pow):
@@ -534,7 +594,18 @@ def exact_text(result: Any) -> str:
 
 
 def _evaluate(expression: str) -> str:
-    return exact_text(parse_expression(expression))
+    result = parse_expression(expression)
+    # N(...) asks for a decimal, so do not turn it back into a fraction.
+    return str(result) if re.search(r"\bN\s*\(", expression) else exact_text(result)
+
+
+def _arithmetic(expression: str) -> str:
+    """Exact value of a digits-and-operators expression; an error if it has none."""
+    result = parse_expression(expression)
+    # 1/0 is sympy's ``zoo``; that deserves an explanation, not a symbol.
+    if not getattr(result, "is_finite", False):
+        raise UnsupportedExpression("no finite value")
+    return exact_text(result)
 
 
 def _solve(equation: str, variable: str) -> str:
@@ -576,6 +647,7 @@ def _equivalent(left: str, right: str) -> str:
 
 
 OPERATIONS: dict[str, Callable[..., str]] = {
+    "arithmetic": _arithmetic,
     "evaluate": _evaluate,
     "solve": _solve,
     "differentiate": _differentiate,

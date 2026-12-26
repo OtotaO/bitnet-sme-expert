@@ -92,7 +92,12 @@ class LanceDBRetriever:
             .to_list()
         )
         docs = [self._row_to_doc(row) for row in results]
-        return self.reranker.rerank(query, docs, top_k=k)
+        try:
+            return self.reranker.rerank(query, docs, top_k=k)
+        except Exception:
+            # Reranking only reorders; the fused order is still a good answer.
+            logger.exception("rag.rerank.failed")
+            return docs[:k]
 
     @staticmethod
     def _row_to_doc(row: dict[str, Any]) -> Document:

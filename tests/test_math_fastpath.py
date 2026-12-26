@@ -335,3 +335,63 @@ def test_question_length_is_capped_at_the_api_boundary() -> None:
         with pytest.raises(ValidationError):
             model(question="x" * (MAX_QUESTION_LEN + 1))
         assert model(question="x" * MAX_QUESTION_LEN).question
+
+
+@pytest.mark.parametrize("payload", ["(99999999^5000+1)^(1/2)", "((0.1^5000)^5000)^50"])
+def test_costly_arithmetic_cannot_freeze_the_server(
+    payload: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Digits and operators alone kept sympy busy for minutes, in the API process,
+    holding the interpreter lock: no other request was served."""
+    real = math_module.pool.run
+    monkeypatch.setattr(math_module.pool, "run", lambda op, **kw: real(op, timeout=1.0, **kw))
+    started = time.monotonic()
+    assert _try_fast_path(payload) is None
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("θ + 2*λ", "θ + 2*λ"),
+        ("sin(π/2)", "1"),
+        ("max(1, 2) + min(3, 4)", "5"),
+        ("pow(2, 10)", "1024"),
+        ("prime(10001)", "104743"),
+        ("binomial(10000, 2)", "49995000"),
+        ("limit(1/x, x, 0, '-')", "-oo"),
+        ("N(1/3, 5)", "0.33333"),
+    ],
+)
+def test_ordinary_notation_is_understood(expression: str, expected: str) -> None:
+    assert evaluate(expression) == expected
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "integrate(exp(x)/x, x)",
+        "integrate(sin(x)/x, x)",
+        "integrate(cos(x)/x, x)",
+        "integrate(1/log(x), x)",
+        "integrate(exp(x**2), x)",
+        "integrate(sin(x**2), x)",
+        "integrate(cos(x**2), x)",
+        "integrate(abs(x), x)",
+        "(x >= -2) & (x <= 2)",
+        "Piecewise((x, x > 0), (1, True))",
+    ],
+)
+def test_a_tool_can_read_back_what_a_tool_printed(expression: str) -> None:
+    printed = evaluate(expression)
+    assert not printed.startswith("[")
+    assert evaluate(printed) == printed
+
+
+@pytest.mark.parametrize("expression", ["round(3.6)", "sorted(x)", "_x + 1", "f.__class__"])
+def test_unsupported_names_are_errors_not_answers(expression: str) -> None:
+    assert evaluate(expression).startswith("[")
+
+
+def test_a_huge_binomial_is_refused() -> None:
+    assert evaluate("binomial(10**7, 5*10**6)").startswith("[refused")
