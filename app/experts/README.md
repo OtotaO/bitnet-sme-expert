@@ -63,7 +63,8 @@ fill in a small contract.
    fields in `tests/eval/loader.py:DOMAIN_INPUTS`, a metric in
    `tests/eval/test_eval.py`, and in `scripts/run_eval.py` an entry in each of
    `_PROGRAMS`, `_GRADERS`, `_DEFAULT_GRADER` and `DEFAULT_THRESHOLDS`. To compile
-   it, add it to `DOMAINS` in `scripts/optimize.py`.
+   it, add it to `DOMAINS` in `scripts/optimize.py`. Tests that list the three
+   bundled domains will fail until you add yours to them.
 
 ## Usage
 

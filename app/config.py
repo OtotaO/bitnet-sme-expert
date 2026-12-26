@@ -17,15 +17,9 @@ import re
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from dotenv import load_dotenv
 from limits import parse_many
 from pydantic import Field, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
-
-# Provider keys and the DSPY_LM_* / RAG_* / CODE_SANDBOX_* variables are read from
-# the process environment, not from ``Settings``. Loading .env here covers every
-# entry point (server, CLI, MCP server, scripts) before anything reads them.
-load_dotenv(".env")
 
 
 class Environment(StrEnum):

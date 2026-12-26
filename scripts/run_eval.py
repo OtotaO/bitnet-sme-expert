@@ -43,7 +43,6 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import dspy
-from dspy.utils.exceptions import AdapterParseError
 
 # Make `app.*` and `tests.eval.*` importable when run from repo root.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +52,7 @@ if str(REPO_ROOT) not in sys.path:
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
 from app.llm import ROLES, configure_dspy, get_lm
 from tests.eval.exec import code_exec_metric
-from tests.eval.judge import general_judge_metric
+from tests.eval.judge import UNPARSEABLE, general_judge_metric
 from tests.eval.loader import DOMAIN_INPUTS, load_split
 from tests.eval.test_eval import code_metric, general_metric, math_metric
 
@@ -136,7 +135,7 @@ def evaluate_items(
     def answer(**inputs: object) -> dspy.Prediction:
         try:
             return program(**inputs)
-        except AdapterParseError:
+        except UNPARSEABLE:
             return dspy.Prediction()
         except Exception as exc:
             errors.append(exc)

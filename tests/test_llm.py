@@ -112,15 +112,26 @@ def test_judge_role_is_deterministic_by_default() -> None:
     assert llm._resolve_spec("judge").temperature == 0.0
 
 
-@pytest.mark.parametrize("model", ["openai/gpt-5", "openai/gpt-5-mini", "openai/o3"])
+@pytest.mark.parametrize("model", ["openai/gpt-5", "openai/gpt-5.5", "openai/o3"])
 def test_reasoning_models_can_serve_a_role(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
     """DSPy refuses to build one with a chat model's sampling, which stopped startup."""
     monkeypatch.setenv("DSPY_LM_GENERAL", model)
     monkeypatch.setenv("DSPY_LM_GENERAL_TEMPERATURE", "0.0")
     lm = llm.get_lm("general")
     assert lm.kwargs["temperature"] is None
-    assert lm.kwargs["max_completion_tokens"] is None
-    assert llm._fallback_entry(model)["temperature"] is None
+    assert lm.kwargs.get("max_completion_tokens") is None
+    assert lm.kwargs.get("max_tokens") is None
+    assert llm.with_overrides(lm, max_tokens=64, temperature=0.2, top_p=0.5) is lm
+    entry = llm._fallback_entry(model)
+    assert (entry["temperature"], entry["max_tokens"], entry["top_p"]) == (None, None, None)
+
+
+def test_truncated_reasoning_answer_is_not_a_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DSPY_LM_GENERAL", "openai/gpt-5")
+    lm = llm.get_lm("general")
+    lm._check_truncation({"choices": [SimpleNamespace(finish_reason="length")]})
 
 
 def test_chat_models_keep_their_sampling() -> None:

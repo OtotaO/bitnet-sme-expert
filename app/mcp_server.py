@@ -43,6 +43,12 @@ _service_lock = asyncio.Lock()
 _DOMAINS = tuple(d.value for d in ExpertDomain)
 
 
+def _tool_error(exc: Exception) -> ToolError:
+    # Provider messages can quote keys, endpoints and prompts: log, don't send.
+    logger.error("mcp.ask_expert.failed", exc_info=exc)
+    return ToolError(f"The expert failed ({type(exc).__name__}).")
+
+
 async def _get_service() -> ExpertService:
     """Build the expert service once, lazily, on first tool call."""
     global _service  # noqa: PLW0603 — lazy module-level singleton
@@ -73,13 +79,14 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
         expert, _domain, _confidence = await service.select_expert(
             question, ExpertDomain(domain) if domain is not None else None
         )
-        result = await expert.generate(question, context={})
     except LookupError:
         return "No experts are available."
+    except Exception as exc:  # the router is a model call too
+        raise _tool_error(exc) from None
+    try:
+        result = await expert.generate(question, context={})
     except Exception as exc:
-        # Provider messages can quote keys, endpoints and prompts: log, don't send.
-        logger.exception("mcp.ask_expert.failed")
-        raise ToolError(f"The expert failed ({type(exc).__name__}).") from None
+        raise _tool_error(exc) from None
     return str(result.get("response", ""))
 
 

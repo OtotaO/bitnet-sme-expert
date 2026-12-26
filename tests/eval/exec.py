@@ -132,7 +132,8 @@ def extract_code(text: str) -> str:
     Code that parses is graded whole, because a docstring may contain a fence. Later blocks are usually usage examples, so the first is the safest reading
     of "the solution" when a model adds prose or several blocks.
     """
-    with contextlib.suppress(SyntaxError, ValueError):
+    # The last two: a runaway reply can be nested too deeply for the parser.
+    with contextlib.suppress(SyntaxError, ValueError, MemoryError, RecursionError):
         ast.parse(text)
         return text
     match = _FENCED_BLOCK.search(text)
@@ -147,6 +148,6 @@ def code_exec_metric(example, prediction, *_, **__) -> float:
     """
     code = extract_code(str(getattr(prediction, "code", "") or ""))
     test = str(getattr(example, "test", "") or "")
-    if not code.strip() or not test.strip():
+    if not code.strip() or not test.strip() or "\0" in code:  # NUL cannot be passed to Python
         return 0.0
     return float(run_code_test(code, test))

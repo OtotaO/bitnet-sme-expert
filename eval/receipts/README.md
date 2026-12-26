@@ -8,7 +8,8 @@
 Committed proof artifacts from the optimizer. Each `scripts/optimize.py` run
 writes `<domain>-<optimizer>.json` here with the **held-out** baseline and
 compiled scores, the delta, the LM used, and the split sizes; receipts written
-since 2026-12-26 also carry the date and 95% Wilson intervals. The current
+since 2026-12-26 also carry the date, 95% Wilson intervals, and how many model calls
+failed during compilation. The current
 `math-miprov2.json` (verbatim) — **+0.18** held-out, from one run:
 
 ```json

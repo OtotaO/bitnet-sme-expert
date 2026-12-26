@@ -19,12 +19,14 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import dspy
+from dspy.utils.callback import BaseCallback
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
 from app.llm import ROLES, configure_dspy, get_lm, sampling
@@ -55,6 +57,23 @@ DOMAINS: dict[str, dict] = {
 def _baseline(program: dspy.Module, devset: list[dspy.Example], metric) -> float:
     scored = evaluate_items(program, devset, metric)
     return sum(score for _example, score in scored) / len(scored)
+
+
+class LMErrorCounter(BaseCallback):
+    """Counts failed model calls while compiling.
+
+    DSPy scores them as wrong answers when it compares candidates. One is no reason to
+    throw away a paid run, but the receipt has to say so.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self._lock = threading.Lock()
+
+    def on_lm_end(self, call_id, outputs, exception=None) -> None:
+        if exception is not None:
+            with self._lock:
+                self.count += 1
 
 
 def _optimize_miprov2(program, devset, metric, auto: str):
@@ -113,20 +132,30 @@ def main() -> int:
     lm = get_lm(role)
     print(f"LM ({role} role): {getattr(lm, 'model', 'unknown')}")
 
-    # Built before the baseline is paid for, so a bad model name fails first.
+    # Checked before the baseline is paid for: GEPA only logs a failing reflection
+    # model, and then runs to the end without proposing anything.
     reflection_lm = dspy.LM(
         args.reflection_lm, **sampling(args.reflection_lm, max_tokens=16_000, temperature=1.0)
     )
+
+    if args.optimizer == "gepa":
+        reflection_lm("Reply with OK.")
 
     baseline_program = program_cls()
     with dspy.context(lm=lm):
         baseline_score = _baseline(baseline_program, holdout, metric)
         print(f"Baseline holdout score: {baseline_score:.4f}")
 
-        if args.optimizer == "miprov2":
-            compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
-        else:
-            compiled = _optimize_gepa(baseline_program, trainset, metric, args.auto, reflection_lm)
+        errors = LMErrorCounter()
+        with dspy.context(callbacks=[errors]):
+            if args.optimizer == "miprov2":
+                compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
+            else:
+                compiled = _optimize_gepa(
+                    baseline_program, trainset, metric, args.auto, reflection_lm
+                )
+        if errors.count:
+            print(f"WARNING: {errors.count} model calls failed during compilation.")
 
         optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")
@@ -155,6 +184,7 @@ def main() -> int:
         "delta": optimized_score - baseline_score,
         "n_train": len(trainset),
         "n_holdout": n,
+        "compile_lm_errors": errors.count,
         # 95% Wilson intervals. When they overlap, one run does not settle it.
         "baseline_ci95": interval(baseline_score),
         "optimized_ci95": interval(optimized_score),

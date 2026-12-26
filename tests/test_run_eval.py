@@ -206,18 +206,21 @@ def test_one_unanswered_item_fails_the_run() -> None:
 def test_unparseable_output_is_a_wrong_answer_not_an_outage() -> None:
     import dspy
     from dspy.utils.exceptions import AdapterParseError
+    from pydantic import TypeAdapter
 
     def program(question: str) -> dspy.Prediction:
         if question == "0":
             raise AdapterParseError(
                 "ChatAdapter", dspy.Signature("question -> answer"), "gibberish"
             )
+        if question == "1":  # what DSPy raises for `confidence: high`
+            TypeAdapter(float).validate_python("high")
         return dspy.Prediction(answer="ok")
 
     scored = run_eval.evaluate_items(
         program, _items(3), lambda _ex, pred: float(getattr(pred, "answer", "") == "ok")
     )
-    assert [score for _example, score in scored] == [0.0, 1.0, 1.0]
+    assert [score for _example, score in scored] == [0.0, 0.0, 1.0]
 
 
 def test_eval_never_uses_a_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:

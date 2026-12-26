@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import app.config  # noqa: F401 - loads .env, as the server does
+import app  # noqa: F401 - loads .env, as the server does
 
 logger = logging.getLogger("build_rag_index")
 

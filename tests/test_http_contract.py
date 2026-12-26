@@ -256,7 +256,13 @@ def test_readiness_counts_only_experts_that_started(
 @pytest.mark.parametrize("value", ["", "missing/dir"])
 def test_metrics_directory_is_created_or_ignored(tmp_path: Path, value: str) -> None:
     """A missing one made every request a 500 when the image's CMD was overridden."""
-    env = {**os.environ, "PROMETHEUS_MULTIPROC_DIR": str(tmp_path / value) if value else ""}
+    # From .env, which must be read before the metrics client is imported.
+    (tmp_path / ".env").write_text(
+        f"PROMETHEUS_MULTIPROC_DIR={tmp_path / value if value else ''}\n"
+    )
+    repo = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": str(repo)}
+    env.pop("PROMETHEUS_MULTIPROC_DIR", None)
     probe = "import app; from prometheus_client import Counter; Counter('c', 'c').inc()"
-    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=60)
+    subprocess.run([sys.executable, "-c", probe], env=env, cwd=tmp_path, check=True, timeout=60)
     assert not value or list((tmp_path / value).iterdir())

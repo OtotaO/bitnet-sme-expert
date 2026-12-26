@@ -50,8 +50,8 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/metrics` totals across workers (`PROMETHEUS_MULTIPROC_DIR`, set in the image).
 - `CODE_SANDBOX_TIMEOUT_S`: sandboxed snippets that never return are killed.
 - The math tools accept Greek and other Unicode symbols, `max`/`min`/`pow`,
-  inequalities and special functions, so they can read back their own results.
-- OpenAI reasoning models (`openai/gpt-5`, o-series) can serve any role, be evaluated
+  inequalities and special functions, so they can read back most of their own results.
+- OpenAI reasoning models (`openai/gpt-5`, `openai/gpt-5.5`, o-series) can serve any role, be evaluated
   and act as GEPA's reflection model. DSPy rejected the settings we passed them.
 - The production image honors `PORT`; `make dev` and `make run` honor `.env`.
 - `run_eval.py --compiled` scores a compiled program. The documented command for
@@ -71,9 +71,11 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   removed. Both models now run on sentence-transformers and FlagEmbedding is gone; a
   failing reranker leaves the fused order in place. `build_rag_index.py` honors the
   `RAG_*` settings.
-- Evals and optimizer runs fail if any item could not be answered. Up to nine
-  provider errors were scored as wrong answers. They also ignore fallback models,
-  whose answers would have been recorded under the primary's name.
+- An eval fails if the provider could not answer every item; up to nine errors were
+  scored as wrong answers. Evals also ignore fallback models, whose answers would have
+  been recorded under the primary's name. This covers `run_eval.py`, `make test-eval`
+  and the before and after scores of `optimize.py`, whose receipts now also count the
+  calls that failed during compilation (`compile_lm_errors`).
 - `modal_serve.py` pinned a vLLM release that no longer starts with the libraries it
   resolves, and used one GPU of `H100:2`. Now vLLM 0.35.0 and every GPU.
 - `bitnet_setup.sh` never downloaded the model and passed upstream a model name it

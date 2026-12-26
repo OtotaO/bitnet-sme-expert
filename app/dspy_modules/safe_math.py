@@ -31,6 +31,8 @@ import math
 import operator
 import re
 import sys
+import tokenize
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -324,7 +326,13 @@ _FUNCTION_NAMES = [
     "catalan",
     "LambertW",
     # Special functions that integrate() and solve() return. The model feeds one
-    # tool's result into the next, so whatever a tool prints must parse again.
+    # tool's result into the next, so what a tool prints should parse again. (Not
+    # everything does: rarer results such as ``CRootOf`` and ``hyper`` are refused.)
+    "Shi",
+    "Chi",
+    "elliptic_f",
+    "elliptic_e",
+    "elliptic_k",
     "Ei",
     "Si",
     "Ci",
@@ -389,8 +397,8 @@ _FUNCTIONS: dict[str, Callable[..., Any]] = {name: getattr(sympy, name) for name
 _FUNCTIONS |= {"abs": sympy.Abs, "max": sympy.Max, "min": sympy.Min}
 
 # Functions whose integer argument sets the size of an integer result.
-# `binomial` is bounded separately; `prime` is slow for a large argument but its
-# result is small, so the worker's time limit is the right bound for it.
+# `binomial` and `prime` have bounds of their own (see `_check_growth`).
+_MAX_PRIME_INDEX = 10**7
 _GROWING = {
     "factorial", "factorial2", "gamma", "fibonacci", "lucas",
     "harmonic", "bernoulli", "catalan",
@@ -405,9 +413,19 @@ _COMPARISONS: dict[type[ast.AST], Callable[..., Any]] = {
     ast.GtE: sympy.Ge,
 }
 
+
+def _normalize_names(tokens: list[Any], _local: Any, _global: Any) -> list[Any]:
+    """Spell names the way Python will read them, so a mathematical italic x is ``x``."""
+    return [
+        (token[0], unicodedata.normalize("NFKC", token[1])) if token[0] == tokenize.NAME else token
+        for token in tokens
+    ]
+
+
 # sympy's own tokenizer passes, minus ``lambda`` support. They rewrite tokens
 # only; evaluation is what `parse_expression` replaces.
 _TRANSFORMATIONS = (
+    _normalize_names,
     sympy_parser.auto_symbol,
     sympy_parser.repeated_decimals,
     sympy_parser.auto_number,
@@ -423,8 +441,12 @@ _NUMERIC_TEXT = re.compile(r"[0-9.]+(?:[eE][+-]?[0-9]{1,4})?")
 
 
 def _checked_name(name: str) -> str:
-    """``name`` if it is a plain identifier. Unicode letters (``θ``) are fine: neither
-    ``Symbol`` nor ``Function`` evaluates its argument."""
+    """``name`` if it is a plain identifier, Unicode letters (``θ``) included.
+
+    sympy may later compile names into Python source (``lambdify``), where a
+    full-width spelling of ``print`` is the real one. So normalize before any check, not after.
+    """
+    name = unicodedata.normalize("NFKC", name)
     if len(name) > _MAX_NAME_LEN or name.startswith("_") or not name.isidentifier():
         raise UnsupportedExpression(f"invalid name {name[:40]!r}")
     return name
@@ -470,10 +492,15 @@ _FUNCTIONS["pow"] = _TOKEN_NAMES["pow"] = _power
 
 def _check_growth(name: str, args: list[Any]) -> None:
     """Refuse an integer function whose exact result would be enormous."""
-    if name == "binomial" and len(args) == 2 and all(a.is_Integer for a in args):
-        n, k = (abs(int(a)) for a in args)
-        if min(k, abs(n - k)) * max(1, n.bit_length()) > _MAX_POW_RESULT_BITS:
+    numeric = [a for a in args if getattr(a, "is_number", False) and a.is_real]
+    if name == "binomial" and len(numeric) == len(args) == 2:
+        n, k = (int(a) for a in numeric)
+        if n < 0:  # C(-n, k) is C(n + k - 1, k) up to sign
+            n = abs(k) - n - 1
+        if min(abs(k), abs(n - k)) * max(1, n.bit_length()) > _MAX_POW_RESULT_BITS:
             raise _Refused("result too large to compute")
+    if name == "prime" and any(a > _MAX_PRIME_INDEX for a in numeric):
+        raise _Refused(f"prime argument exceeds {_MAX_PRIME_INDEX}")
     if name in _GROWING:
         for arg in args:
             if getattr(arg, "is_number", False) and abs(arg) > MAX_LITERAL_EXPONENT:

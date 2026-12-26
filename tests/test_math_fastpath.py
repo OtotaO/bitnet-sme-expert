@@ -377,6 +377,7 @@ def test_ordinary_notation_is_understood(expression: str, expected: str) -> None
         "integrate(exp(x**2), x)",
         "integrate(sin(x**2), x)",
         "integrate(cos(x**2), x)",
+        "integrate(sinh(x)/x, x)",
         "integrate(abs(x), x)",
         "(x >= -2) & (x <= 2)",
         "Piecewise((x, x > 0), (1, True))",
@@ -393,5 +394,28 @@ def test_unsupported_names_are_errors_not_answers(expression: str) -> None:
     assert evaluate(expression).startswith("[")
 
 
-def test_a_huge_binomial_is_refused() -> None:
-    assert evaluate("binomial(10**7, 5*10**6)").startswith("[refused")
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "binomial(10**7, 5*10**6)",
+        "binomial(-1000000, 1000000)",
+        "binomial(10**7 + 0.5, 5*10**6)",
+        "prime(10**12)",
+    ],
+)
+def test_huge_integer_functions_are_refused_up_front(expression: str) -> None:
+    reply = run_operation("evaluate", {"expression": expression})
+    assert "refused" in reply, reply
+
+
+def test_lookalike_letters_are_the_letters_they_look_like() -> None:
+    """Python folds a mathematical italic x to ``x`` in the code sympy generates. The
+    parser must too, or they are two variables here and a full-width ``print`` is an
+    unknown function here but the real one there."""
+    x, pi = "\N{MATHEMATICAL ITALIC SMALL X}", "\N{MATHEMATICAL ITALIC SMALL PI}"
+    fullwidth_print = "\N{FULLWIDTH LATIN SMALL LETTER P}rint"
+    assert call_tool("differentiate", expression=f"{x}**2", variable="x") == "2*x"
+    assert call_tool("differentiate", expression="x**2", variable=x) == "2*x"
+    assert evaluate(f"sin({pi}/2)") == "1"
+    refused = evaluate(f"N(Sum((1 + n*{fullwidth_print}(7))/factorial(n), (n, 0, oo)))")
+    assert "unsupported function 'print'" in refused

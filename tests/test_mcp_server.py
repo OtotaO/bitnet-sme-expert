@@ -106,8 +106,9 @@ async def test_concurrent_first_calls_build_one_service(monkeypatch: pytest.Monk
     assert all(s is built[0] for s in services)
 
 
+@pytest.mark.parametrize("error", [RuntimeError("bad key: sk-leak"), KeyError("sk-leak")])
 async def test_provider_errors_do_not_reach_the_client(
-    mock_lms, monkeypatch: pytest.MonkeyPatch
+    mock_lms, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     import app.mcp_server as server
     from app.bootstrap import build_expert_service
@@ -116,7 +117,7 @@ async def test_provider_errors_do_not_reach_the_client(
     monkeypatch.setattr(server, "_service", service)
 
     async def boom(*_: object, **__: object) -> None:
-        raise RuntimeError("Incorrect API key: sk-leak")
+        raise error
 
     for expert in service._experts.values():
         monkeypatch.setattr(expert, "generate", boom)
@@ -124,5 +125,5 @@ async def test_provider_errors_do_not_reach_the_client(
         await client.initialize()
         result = await client.call_tool("ask_expert", {"question": "hi", "domain": "math"})
     assert result.isError
-    assert "RuntimeError" in result.content[0].text
+    assert type(error).__name__ in result.content[0].text
     assert "sk-leak" not in result.content[0].text
