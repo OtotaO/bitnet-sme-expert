@@ -62,6 +62,8 @@ def build_retriever() -> Retriever | None:
             table_name=os.environ.get("RAG_TABLE_NAME", "documents"),
             prefetch_k=int(os.environ.get("RAG_PREFETCH_K", "30")),
         )
+        # Fail here, at startup, rather than on the first question.
+        retriever.open()
         logger.info(
             "rag.retriever.built",
             extra={

@@ -109,6 +109,25 @@ def test_extract_code_takes_the_first_block_and_tolerates_prose() -> None:
     assert code_exec_metric(example, chatty) == 1.0
 
 
+def test_a_fence_inside_a_docstring_is_not_the_answer() -> None:
+    code = f'''"""Example:
+
+```python
+factorial(3)
+```
+"""
+{_FACTORIAL}'''
+    assert extract_code(code) == code
+    example = SimpleNamespace(test="assert factorial(4) == 24")
+    assert code_exec_metric(example, SimpleNamespace(code=code)) == 1.0
+
+
+@pytest.mark.parametrize("junk", ["x = " + "-" * 6000 + "1", "x" + ".f()" * 6000, "x = 1\0"])
+def test_runaway_output_is_wrong_not_a_crash(junk: str) -> None:
+    example = SimpleNamespace(test="assert factorial(4) == 24")
+    assert code_exec_metric(example, SimpleNamespace(code=junk)) == 0.0
+
+
 def test_strip_code_fences() -> None:
     assert strip_code_fences("x = 1") == "x = 1"
     assert strip_code_fences("```python\nx = 1\n```") == "x = 1"

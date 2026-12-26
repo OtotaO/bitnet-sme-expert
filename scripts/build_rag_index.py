@@ -12,13 +12,15 @@ Example:
         --chunk-chars 800
 
 The resulting index is what ``RAG_INDEX_PATH=rag/index RAG_ENABLED=1`` reads
-from at runtime.
+from at runtime. ``RAG_INDEX_PATH``, ``RAG_TABLE_NAME`` and ``RAG_EMBEDDER_MODEL``
+are the defaults here too, so the index matches what the server looks for.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import uuid
 from collections.abc import Iterable
@@ -27,6 +29,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+import app  # noqa: F401 - loads .env, as the server does
 
 logger = logging.getLogger("build_rag_index")
 
@@ -62,8 +66,10 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("rag/corpus"),
         help="Directory to ingest. Defaults to the bundled starter corpus.",
     )
-    parser.add_argument("--index-path", type=Path, default=Path("rag/index"))
-    parser.add_argument("--table-name", default="documents")
+    parser.add_argument(
+        "--index-path", type=Path, default=Path(os.environ.get("RAG_INDEX_PATH", "rag/index"))
+    )
+    parser.add_argument("--table-name", default=os.environ.get("RAG_TABLE_NAME", "documents"))
     parser.add_argument("--chunk-chars", type=int, default=800)
     parser.add_argument(
         "--suffixes",
@@ -72,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--embedder-model",
-        default="BAAI/bge-m3",
+        default=os.environ.get("RAG_EMBEDDER_MODEL", "BAAI/bge-m3"),
         help="HF model id for the dense embedder.",
     )
     args = parser.parse_args(argv)

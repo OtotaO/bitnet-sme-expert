@@ -15,7 +15,7 @@ from ..dspy_modules import RouterProgram
 from ..llm import get_lm
 from ..models.expert import BaseExpert
 from ..observability import get_request_id, record_domain_outcome
-from ..schemas.base import ExpertDomain
+from ..schemas.base import ExpertDomain, unit_interval
 from ..schemas.request import CollaborateRequest, QueryRequest
 
 logger = logging.getLogger(__name__)
@@ -38,9 +38,15 @@ class ExpertService:
         self.logger.info("ExpertService.initializing")
         start = datetime.now(UTC)
 
-        init_tasks = [e.initialize() for e in self._experts.values() if not e.initialized]
-        if init_tasks:
-            await asyncio.gather(*init_tasks, return_exceptions=True)
+        # One broken expert must not take the others down, but it must be loud:
+        # it is simply absent from routing afterwards.
+        pending = [e for e in self._experts.values() if not e.initialized]
+        outcomes = await asyncio.gather(*(e.initialize() for e in pending), return_exceptions=True)
+        for expert, outcome in zip(pending, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                self.logger.error(
+                    "expert.init.failed", exc_info=outcome, extra={"expert": expert.name}
+                )
 
         # Lazy router so unit tests can bypass it.
         self._router = dspy.asyncify(RouterProgram())
@@ -137,28 +143,25 @@ class ExpertService:
             domain = ExpertDomain(domain_str)
         except ValueError:
             domain = ExpertDomain.GENERAL
-        try:
-            confidence = float(getattr(prediction, "confidence", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            confidence = 0.0
-        return domain, confidence
+        return domain, unit_interval(getattr(prediction, "confidence", None))
 
     async def select_expert(
         self, question: str, domain: ExpertDomain | None = None
     ) -> tuple[BaseExpert, ExpertDomain, float]:
         """Pick the expert for ``question``: explicit ``domain``, else the router.
 
-        Returns ``(expert, routed_domain, routing_confidence)``. Falls back to any
-        available expert when the routed domain has none; raises ``LookupError``
-        when no expert is registered at all.
+        Returns ``(expert, routed_domain, routing_confidence)``. When the domain
+        has no available expert (it failed to initialize), falls back to the
+        general one, then to any; raises ``LookupError`` when there is none.
         """
         if domain is not None:
             confidence = 1.0
         else:
             domain, confidence = await self.route(question)
-        experts = await self.get_experts_by_domain(domain)
-        if experts:
-            return experts[0], domain, confidence
+        for candidate in (domain, ExpertDomain.GENERAL):
+            experts = await self.get_experts_by_domain(candidate)
+            if experts:
+                return experts[0], domain, confidence
         all_experts = await self.get_all_experts()
         if not all_experts:
             raise LookupError("No experts available")
@@ -242,7 +245,7 @@ class ExpertService:
                     experts[e.id] = e
 
         if not experts:
-            raise ValueError("No experts available for the specified domains")
+            raise LookupError("No experts available for the specified domains")
 
         async def _safe(expert: BaseExpert) -> dict[str, Any]:
             try:
@@ -263,7 +266,8 @@ class ExpertService:
                     extra={"expert_id": expert.id, "domain": expert.domain.value},
                 )
                 return {
-                    "error": str(exc),
+                    # The type only: provider messages can quote keys and URLs.
+                    "error": type(exc).__name__,
                     "success": False,
                     "expert_id": expert.id,
                     "expert_domain": expert.domain.value,
@@ -290,7 +294,7 @@ async def get_expert_service() -> ExpertService:
 
     if expert_service is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Expert service not initialized",
         )
     return expert_service

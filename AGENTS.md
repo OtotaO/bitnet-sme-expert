@@ -45,7 +45,8 @@ receipts**, not any single model.
    middleware. **JWT** stays algorithm-pinned with `require=["exp"]`.
 6. **Never run untrusted code unsandboxed.** Serving uses the opt-in Deno/Pyodide
    sandbox (`app/dspy_modules/code_module.py`); eval uses the timeout-bounded
-   subprocess runner (`tests/eval/exec.py`). The sympy math tools are DoS-guarded.
+   subprocess runner (`tests/eval/exec.py`). Math goes through `safe_math.py`:
+   never pass text to `sympify`/`parse_expr`, which are `eval`.
 7. **Commit/PR conventions:** branch off `main` (never commit to it directly);
    keep CI green (`lint`, `test`, `build-container`, `security`, `eval`); end
    commits with the `Co-Authored-By` trailer.
@@ -67,10 +68,10 @@ make demo-offline       # full stack against a stand-in LLM, no keys
 Python 3.12+, `uv`-managed, single `pyproject.toml` + committed `uv.lock`.
 DSPy is pinned `>=3.2.1` (current stable; 3.3 is beta — don't adopt in CI).
 
-## Current state (2026-12-09) & next work
+## Current state (2026-12-26) & next work
 
-Done and on `main`: the eval gate (50-item holdouts, temp-0, Wilson CIs); a real
-+0.18 MIPROv2 math win; per-route auth + JWT hardening; persisted feedback;
+Done and on `main`: the eval gate (50-item holdouts, temp-0, Wilson CIs); a
++0.18 MIPROv2 math gain (one run); per-route auth + JWT hardening; persisted feedback;
 MLflow optimizer logging; rate-limited paid endpoints; an MCP server; an
 execution-based code-eval harness (foundation); and a substrate-agnostic
 deployment story (HF Inference Providers / Modal vLLM / Modal SFT / local
@@ -84,6 +85,11 @@ token streaming (`/api/v1/query/stream`, SSE); an OpenAI-compatible surface
 execution grading** over a 20/50 `code_exec` split with verified reference
 solutions; an opt-in LLM judge for `general`; opt-in Wilson-lower-bound gating
 (`--gate lower`); per-item failures in eval output.
+
+Unreleased since v3.1 (see CHANGELOG): a full audit. It closed a code-execution
+hole in the math tools, made settings fail at startup when wrong, shares rate
+limits through Redis, made `mypy app` clean and blocking, smoke-tests the image in
+CI, and audits `uv.lock` itself.
 
 Not yet measured (no provider key in the session that built them — do not quote
 numbers for these until a receipt exists): the `exec` code score, the `needle`
@@ -101,8 +107,9 @@ Still open from that issue, in rough priority:
 - Mount MCP inside the FastAPI app (needs an auth story), `make bitnet-demo` on
   real hardware.
 - Prefer **GEPA** over MIPROv2 as gold sets grow (ICLR-2026 SOTA).
-- `mypy app` runs again (it was failing at import-mapping and reporting nothing);
-  it now surfaces ~60 real findings and is still advisory in CI.
+- Add the `OPENAI_API_KEY` secret: until then the `eval` job skips and passes, so
+  no PR has been scored in CI.
+- Repeat the +0.18 math compile over ≥3 seeds; its intervals overlap.
 
 Testing without keys: `tests/conftest.py` provides `mock_lms` / `client`
 fixtures built on LiteLLM's `mock_response`, which keep the whole DSPy → LiteLLM
@@ -120,6 +127,7 @@ app/main.py            FastAPI app + lifespan        app/bootstrap.py   shared e
 app/auth.py            per-route auth (require_role) app/limiter.py     shared SlowAPI limiter
 app/llm.py             per-role LM routing (LiteLLM) app/mcp_server.py  MCP server (dspy-sme-mcp)
 app/dspy_modules/      signatures + Modules          app/experts/       API-contract wrappers (+ streaming)
+app/dspy_modules/safe_math.py, math_worker.py   math parser + killable workers
 app/api/endpoints/     core.py (query/stream/collab) openai_compat.py   /v1 OpenAI-compatible surface
 scripts/run_eval.py    the CI eval gate (holdout)    scripts/optimize.py MIPROv2/GEPA + receipts
 scripts/bitnet_*.sh    local 1-bit serve/demo        scripts/modal_*.py  Modal vLLM serve + Unsloth SFT

@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
-from typing import Any, TypeVar
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
-T = TypeVar("T")
+from pydantic import BaseModel, ConfigDict
 
 
 class ExpertDomain(StrEnum):
-    """Supported expert domains."""
+    """Domains that have an expert. Add a member together with its expert."""
 
     MATH = "math"
     CODE = "code"
     GENERAL = "general"
-    FINANCE = "finance"
-    HEALTH = "health"
-    LEGAL = "legal"
+
+
+def unit_interval(value: Any, default: float = 0.0) -> float:
+    """``value`` as a float clamped to 0-1; ``default`` if it is not a number.
+
+    Confidences are written by a model, so they can be 95, NaN or prose.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(number) else min(1.0, max(0.0, number))
 
 
 class BaseResponse[T](BaseModel):
@@ -39,22 +47,3 @@ class BaseResponse[T](BaseModel):
     message: str = "Operation completed successfully"
     data: T | None = None
     error: dict[str, Any] | None = None
-
-
-class ErrorResponse(BaseResponse[None]):
-    """Error envelope."""
-
-    success: bool = False
-    error: dict[str, Any] = Field(
-        default_factory=lambda: {"code": "error_code", "detail": "Error details"}
-    )
-
-
-class HealthCheck(BaseModel):
-    """Health-check payload."""
-
-    status: str
-    version: str
-    timestamp: str
-    uptime: float
-    environment: str

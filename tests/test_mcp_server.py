@@ -83,3 +83,47 @@ def test_cli_selects_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     assert security.enable_dns_rebinding_protection
     assert "sme.example.com:*" in security.allowed_hosts
     assert "https://sme.example.com:*" in security.allowed_origins
+
+
+async def test_concurrent_first_calls_build_one_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    import app.mcp_server as server
+    from app import bootstrap
+
+    built: list[object] = []
+
+    async def build() -> object:
+        await asyncio.sleep(0.01)
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(bootstrap, "build_expert_service", build)
+    monkeypatch.setattr(server, "_service", None)
+    monkeypatch.setattr(server, "_service_lock", asyncio.Lock())
+    services = await asyncio.gather(*(server._get_service() for _ in range(5)))
+    assert len(built) == 1
+    assert all(s is built[0] for s in services)
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bad key: sk-leak"), KeyError("sk-leak")])
+async def test_provider_errors_do_not_reach_the_client(
+    mock_lms, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    import app.mcp_server as server
+    from app.bootstrap import build_expert_service
+
+    service = await build_expert_service(configure=False)
+    monkeypatch.setattr(server, "_service", service)
+
+    async def boom(*_: object, **__: object) -> None:
+        raise error
+
+    for expert in service._experts.values():
+        monkeypatch.setattr(expert, "generate", boom)
+    async with connect(mcp._mcp_server) as client:
+        await client.initialize()
+        result = await client.call_tool("ask_expert", {"question": "hi", "domain": "math"})
+    assert result.isError
+    assert type(error).__name__ in result.content[0].text
+    assert "sk-leak" not in result.content[0].text

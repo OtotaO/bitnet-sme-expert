@@ -8,8 +8,8 @@ for the simpler paths.
 
 ## What's an "SME" here
 
-A subject-matter expert is a small, specialized LLM program that beats
-general-purpose models on a narrow domain. The thesis: weights frozen at
+A subject-matter expert is a small, specialized LLM program meant to compete
+with general-purpose models on a narrow domain. The thesis, not yet measured: weights frozen at
 1.58-bit (BitNet) plus prompt-level optimization (DSPy MIPROv2 / GEPA) plus
 optional fine-tuning (Unsloth + TRL) is enough to make a 2B-parameter model
 competitive with frontier models *inside its lane*. See

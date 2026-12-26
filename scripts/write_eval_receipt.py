@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -124,11 +125,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     receipts = _load_receipts(args.receipts_dir)
-    stamp = _dt.date.today().isoformat()
-    block_body = render_block(receipts, stamp)
+    today = _dt.date.today().isoformat()
 
     try:
-        updated = inject(readme_text, block_body)
+        # Keep the existing date while the rows are unchanged; otherwise the block
+        # would count as stale every day after it was generated.
+        written = re.search(r"write_eval_receipt\.py` on (\d{4}-\d{2}-\d{2}) from", readme_text)
+        updated = inject(readme_text, render_block(receipts, written[1] if written else today))
+        if updated != readme_text:
+            updated = inject(readme_text, render_block(receipts, today))
     except LookupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -337,34 +337,42 @@ def test_openai_rate_limit_uses_the_openai_shape(client: TestClient) -> None:
     assert body["error"]["code"] == "rate_limit_exceeded"
 
 
-def test_official_openai_sdk_round_trip(client: TestClient) -> None:
+async def test_official_openai_sdk_round_trip(client: TestClient) -> None:
     """The claim is "works with OpenAI clients", so drive the real SDK."""
-    openai = pytest.importorskip("openai")
-    sdk = openai.OpenAI(base_url="http://testserver/v1", api_key="unused", http_client=client)
+    import httpx
+    import openai
 
-    assert [m.id for m in sdk.models.list()] == ["sme-auto", "sme-math", "sme-code", "sme-general"]
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport) as http:
+        sdk = openai.AsyncOpenAI(
+            base_url="http://testserver/v1", api_key="unused", http_client=http, max_retries=0
+        )
+        ids = [m.id async for m in sdk.models.list()]
+        assert ids == ["sme-auto", "sme-math", "sme-code", "sme-general"]
 
-    done = sdk.chat.completions.create(
-        model="sme-auto", messages=[{"role": "user", "content": "Capital of Canada?"}]
-    )
-    assert done.choices[0].message.content == "Ottawa is the capital of Canada."
-    assert done.usage is not None and done.usage.total_tokens > 0
+        done = await sdk.chat.completions.create(
+            model="sme-auto", messages=[{"role": "user", "content": "Capital of Canada?"}]
+        )
+        assert done.choices[0].message.content == "Ottawa is the capital of Canada."
+        assert done.usage is not None and done.usage.total_tokens > 0
 
-    text, usage = "", None
-    for chunk in sdk.chat.completions.create(
-        model="sme-general",
-        messages=[{"role": "user", "content": "Capital?"}],
-        stream=True,
-        stream_options={"include_usage": True},
-    ):
-        if chunk.choices and chunk.choices[0].delta.content:
-            text += chunk.choices[0].delta.content
-        usage = chunk.usage or usage
-    assert text == "Ottawa is the capital of Canada."
-    assert usage is not None and usage.total_tokens > 0
+        text, usage = "", None
+        async for chunk in await sdk.chat.completions.create(
+            model="sme-general",
+            messages=[{"role": "user", "content": "Capital?"}],
+            stream=True,
+            stream_options={"include_usage": True},
+        ):
+            if chunk.choices and chunk.choices[0].delta.content:
+                text += chunk.choices[0].delta.content
+            usage = chunk.usage or usage
+        assert text == "Ottawa is the capital of Canada."
+        assert usage is not None and usage.total_tokens > 0
 
-    with pytest.raises(openai.NotFoundError):
-        sdk.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "x"}])
+        with pytest.raises(openai.NotFoundError):
+            await sdk.chat.completions.create(
+                model="gpt-4o", messages=[{"role": "user", "content": "x"}]
+            )
 
 
 def test_build_question_truncates_an_oversized_system_prompt_instead_of_dropping_it() -> None:

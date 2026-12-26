@@ -23,7 +23,7 @@ from dspy.streaming import StreamListener, StreamResponse
 
 from ..llm import get_lm, with_overrides
 from ..models.expert import BaseExpert as AbstractExpert
-from ..schemas.base import ExpertDomain
+from ..schemas.base import ExpertDomain, unit_interval
 from ..schemas.response import ExpertOutput
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,8 @@ class DSPyExpert(AbstractExpert):
                 logger.info("expert.compiled.loaded", extra={"path": str(compiled)})
             except Exception:
                 logger.exception("expert.compiled.load_failed", extra={"path": str(compiled)})
+                # The load may have replaced some predictors before it failed.
+                program = self._build_program()
         self._raw_program = program
         self.program = dspy.asyncify(program)
 
@@ -115,8 +117,9 @@ class DSPyExpert(AbstractExpert):
         usage = _usage_totals(prediction)
         raw.setdefault("tokens_used", usage["total_tokens"])
         meta = raw.setdefault("metadata", {})
-        if "confidence" in meta and "confidence" not in raw:
-            raw["confidence"] = min(1.0, max(0.0, float(meta["confidence"])))
+        if "confidence" in meta:
+            meta["confidence"] = unit_interval(meta["confidence"])
+            raw.setdefault("confidence", meta["confidence"])
         meta.update(
             {
                 "expert": self.config.name,
@@ -286,6 +289,9 @@ class DSPyExpert(AbstractExpert):
         if rest:
             yield {"type": "delta", "text": rest}
         yield {"type": "final", "result": result}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "model": getattr(get_lm(self.LM_ROLE), "model", "unknown")}
 
     async def _cleanup(self) -> None:
         self.program = None

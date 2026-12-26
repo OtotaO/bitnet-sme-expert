@@ -9,29 +9,36 @@ authorization dependencies (see ``app/auth.py``).
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    CollectorRegistry,
+    generate_latest,
+    multiprocess,
+)
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.exceptions import HTTPException
 
 from app.api.endpoints import api_router
 from app.api.endpoints.openai_compat import openai_error
 from app.api.endpoints.openai_compat import router as openai_router
 from app.bootstrap import register_experts
-from app.config import settings
-from app.core.exceptions import validation_exception_handler
-from app.database import Base, engine, init_db
+from app.config import LogFormat, settings
+from app.core.exceptions import http_exception_handler, validation_exception_handler
+from app.database import engine, init_db
 from app.limiter import limiter, rate_limit_switch
 from app.llm import configure_dspy
 from app.middleware import LoggingMiddleware, setup_cors, setup_error_handling
-from app.models import feedback as _feedback_model  # noqa: F401 — register table for create_all
 from app.observability import configure_logging
 from app.schemas.response import (
     HealthCheckResponse,
@@ -41,14 +48,11 @@ from app.schemas.response import (
 )
 from app.services.expert_service import ExpertService
 
-load_dotenv()
-configure_logging(level=getattr(logging, settings.LOG_LEVEL.value, logging.INFO))
+configure_logging(
+    level=getattr(logging, settings.LOG_LEVEL.value, logging.INFO),
+    json_format=settings.LOG_FORMAT is LogFormat.JSON,
+)
 logger = logging.getLogger(__name__)
-
-# DB bootstrap. There is no migration tool wired in yet, so this create_all is
-# the schema source for dev / test; add Alembic before relying on it in prod.
-Base.metadata.create_all(bind=engine)
-init_db()
 
 expert_service: ExpertService | None = None
 
@@ -59,6 +63,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     global expert_service  # noqa: PLW0603 — module-level singleton wired in lifespan
     logger.info("app.startup")
 
+    # No migration tool is wired in, so create_all is the schema source. It only
+    # creates missing tables; add Alembic before changing an existing one.
+    await run_in_threadpool(init_db)
     configure_dspy()
 
     expert_service = ExpertService()
@@ -103,7 +110,8 @@ async def _rate_limited(request: Request, exc: Exception) -> Response:
     """429 handler. ``/v1`` clients get the OpenAI error shape and a Retry-After."""
     assert isinstance(exc, RateLimitExceeded)
     if not _is_openai_path(request):
-        return _rate_limit_exceeded_handler(request, exc)
+        response: Response = _rate_limit_exceeded_handler(request, exc)
+        return response
     try:
         retry_after = str(int(exc.limit.limit.get_expiry()))
     except Exception:
@@ -127,6 +135,21 @@ async def _invalid_request(request: Request, exc: Exception) -> Response:
     return openai_error(400, message, "invalid_request")
 
 
+async def _http_error(request: Request, exc: Exception) -> Response:
+    """``HTTPException`` handler. ``/v1`` clients get the OpenAI error shape."""
+    if not _is_openai_path(request) or not isinstance(exc, HTTPException):
+        return await http_exception_handler(request, exc)
+    kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
+    return openai_error(
+        exc.status_code,
+        str(exc.detail),
+        f"http_{exc.status_code}",
+        kind="authentication_error" if exc.status_code == 401 else kind,
+        headers=dict(exc.headers or {}),
+    )
+
+
+app.add_exception_handler(HTTPException, _http_error)
 app.add_exception_handler(RateLimitExceeded, _rate_limited)
 app.add_exception_handler(RequestValidationError, _invalid_request)
 # Authorization is enforced per-route via Depends(require_role(...)), not here —
@@ -159,15 +182,21 @@ def _check_redis() -> dict[str, Any]:
         return {"status": "skipped", "reason": "REDIS_URL not configured"}
     import redis
 
-    client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2)
-    client.ping()
+    with redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2) as client:
+        client.ping()
     return {"status": "ok"}
 
 
 def _check_experts() -> dict[str, Any]:
     if expert_service is None:
         return {"status": "error", "reason": "service not initialized"}
-    return {"status": "ok", "count": len(expert_service._experts)}
+    experts = expert_service._experts.values()
+    failed = sorted(e.name for e in experts if not e.initialized)
+    count = len(experts) - len(failed)
+    report: dict[str, Any] = {"status": "ok" if count else "error", "count": count}
+    if failed:
+        report["failed"] = failed
+    return report
 
 
 @app.get("/", include_in_schema=False, response_model=RootInfoResponse)
@@ -192,9 +221,14 @@ async def liveness() -> LivenessResponse:
 
 
 @app.get("/health/ready", response_model=ReadinessResponse)
-async def readiness() -> JSONResponse:
+def readiness() -> JSONResponse:
+    """Dependency checks. Not ``async``: they block, so they belong in the threadpool.
+
+    Redis alone being down reports ``degraded`` but stays 200: the rate limiter
+    falls back to per-process counting, so the instance can still serve.
+    """
     checks: dict[str, Any] = {}
-    failures: dict[str, str] = {}
+    failures: set[str] = set()
     for name, fn in (
         ("database", _check_database),
         ("redis", _check_redis),
@@ -203,22 +237,35 @@ async def readiness() -> JSONResponse:
         try:
             checks[name] = fn()
             if checks[name].get("status") == "error":
-                failures[name] = checks[name].get("reason", "unknown")
+                failures.add(name)
         except Exception as exc:
-            failures[name] = str(exc)
-            checks[name] = {"status": "error", "error": str(exc)}
+            # Public endpoint: driver messages can include hosts and user names.
+            logger.exception("readiness.check_failed", extra={"check": name})
+            failures.add(name)
+            checks[name] = {"status": "error", "error": type(exc).__name__}
 
     body = ReadinessResponse(
         status="ok" if not failures else "degraded",
         checks=checks,
     )
-    code = status.HTTP_200_OK if not failures else status.HTTP_503_SERVICE_UNAVAILABLE
+    ready = not failures - {"redis"}
+    code = status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE
     return JSONResponse(content=body.model_dump(mode="json"), status_code=code)
 
 
 @app.get("/metrics", include_in_schema=False)
-async def metrics() -> PlainTextResponse:
-    return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+def metrics() -> PlainTextResponse:
+    """Prometheus scrape endpoint.
+
+    With several workers a scrape reaches only one of them. Setting
+    ``PROMETHEUS_MULTIPROC_DIR`` (the production image does) makes the workers
+    share their samples through files, and this reports the total.
+    """
+    registry = REGISTRY
+    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    return PlainTextResponse(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
 
 if __name__ == "__main__":

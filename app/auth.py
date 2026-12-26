@@ -13,6 +13,7 @@ clock skew.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -23,29 +24,34 @@ _BEARER = {"WWW-Authenticate": "Bearer"}
 
 
 def _auth_enforced() -> bool:
-    """Auth is enforced when explicitly enabled, or always in production.
+    """Whether role checks apply (see ``Settings.auth_enforced``).
 
-    In development with ``ENABLE_AUTHENTICATION=False`` the guards are bypassed
-    so local work doesn't need a token — matching the prior middleware's
-    behavior, but the production validator still forbids shipping with auth off.
+    Local development and tests may run without tokens; staging and production
+    never do, whatever ``ENABLE_AUTHENTICATION`` says.
     """
-    return settings.ENABLE_AUTHENTICATION or settings.is_production
+    return settings.auth_enforced
 
 
-def _decode(token: str) -> dict:
-    return jwt.decode(
+def _decode(token: str) -> dict[str, Any]:
+    claims: dict[str, Any] = jwt.decode(
         token,
         settings.JWT_SECRET_KEY,
         algorithms=[settings.JWT_ALGORITHM],  # pinned — never read alg from the token
         leeway=30,  # seconds, for clock skew
         options={"require": ["exp"], "verify_signature": True, "verify_exp": True},
     )
+    return claims
 
 
-async def get_current_claims(request: Request) -> dict:
+async def get_current_claims(request: Request) -> dict[str, Any]:
     """Validate the bearer token and return its claims (or a dev-bypass admin)."""
     if not _auth_enforced():
         return {"sub": "dev-bypass", "role": "admin"}
+    return _bearer_claims(request)
+
+
+def _bearer_claims(request: Request) -> dict[str, Any]:
+    """Claims of the request's bearer token; 401 if it is missing or invalid."""
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing bearer token", headers=_BEARER)
@@ -60,7 +66,7 @@ async def get_current_claims(request: Request) -> dict:
         ) from None
 
 
-def claim_roles(claims: dict) -> set[str]:
+def claim_roles(claims: dict[str, Any]) -> set[str]:
     """Collect roles from a ``role`` string and/or a ``roles`` list claim."""
     roles: set[str] = set()
     role = claims.get("role")
@@ -72,10 +78,10 @@ def claim_roles(claims: dict) -> set[str]:
     return roles
 
 
-def require_role(*allowed: str) -> Callable[..., Awaitable[dict]]:
+def require_role(*allowed: str) -> Callable[..., Awaitable[dict[str, Any]]]:
     """Dependency factory: require any of ``allowed`` roles on the caller."""
 
-    async def checker(claims: dict = Depends(get_current_claims)) -> dict:
+    async def checker(claims: dict[str, Any] = Depends(get_current_claims)) -> dict[str, Any]:
         if not _auth_enforced():
             return claims
         if not claim_roles(claims).intersection(allowed):
@@ -83,3 +89,13 @@ def require_role(*allowed: str) -> Callable[..., Awaitable[dict]]:
         return claims
 
     return checker
+
+
+async def require_query_access(request: Request) -> None:
+    """Guard for the routes that spend provider tokens.
+
+    Public unless ``REQUIRE_AUTH_FOR_QUERIES`` is on; then any valid token will
+    do. OpenAI clients can pass the JWT as their ``api_key``.
+    """
+    if settings.REQUIRE_AUTH_FOR_QUERIES:
+        _bearer_claims(request)

@@ -10,21 +10,32 @@ Two modes, selected at construction time from the environment:
   the user. Matches the tool-augmented pattern ``MathProgram`` uses with
   sympy and ``CodeProgram`` uses with the sandbox.
 
-The agentic path produces grounded answers with citations; the plain path
-relies entirely on the LM's parametric knowledge. Switching between them is
-an env-var flip — no code changes.
+The agentic path attaches every passage it retrieved to ``prediction.sources``;
+the plain path relies entirely on the LM's parametric knowledge. Switching
+between them is an env-var flip — no code changes.
 """
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
+from typing import TYPE_CHECKING
 
 import dspy
 
 from .signatures import AnswerGeneralQuestion
 
+if TYPE_CHECKING:
+    from app.retrieval import Document, Retriever
+
 logger = logging.getLogger(__name__)
+
+# Passages retrieved during the current call. The program instance is shared by
+# concurrent requests, so they cannot be collected on ``self``.
+_retrieved: contextvars.ContextVar[list[Document] | None] = contextvars.ContextVar(
+    "retrieved_documents", default=None
+)
 
 
 class GeneralProgram(dspy.Module):
@@ -44,7 +55,7 @@ class GeneralProgram(dspy.Module):
             self.predict = dspy.ChainOfThought(AnswerGeneralQuestion)
 
     @staticmethod
-    def _maybe_build_retriever() -> object | None:
+    def _maybe_build_retriever() -> Retriever | None:
         try:
             from app.retrieval import build_retriever
         except ImportError:
@@ -69,12 +80,24 @@ class GeneralProgram(dspy.Module):
         if self.retriever is None:
             return "[retrieval unavailable]"
         try:
-            docs = list(self.retriever.search(query, k=5))  # type: ignore[union-attr]
+            docs = list(self.retriever.search(query, k=5))
         except Exception as exc:
-            return f"[retrieval error] {type(exc).__name__}: {exc}"
+            logger.exception("rag.search.failed")
+            return f"[retrieval error] {type(exc).__name__}"
         if not docs:
             return "[no results]"
+        collected = _retrieved.get()
+        if collected is not None:
+            collected.extend(docs)
         return "\n\n".join(f"[{doc.source or 'unknown'}] {doc.text}" for doc in docs)
 
     def forward(self, question: str) -> dspy.Prediction:
-        return self.predict(question=question)
+        collected: list[Document] = []
+        token = _retrieved.set(collected)
+        try:
+            prediction = self.predict(question=question)
+        finally:
+            _retrieved.reset(token)
+        unique = {(doc.source, doc.text): doc for doc in collected}
+        prediction.sources = [doc.to_citation() for doc in unique.values()]
+        return prediction

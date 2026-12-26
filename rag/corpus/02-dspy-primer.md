@@ -45,5 +45,9 @@ adapter, change the optimizer — none of that touches caller code.
 ## What we don't use yet
 
 - `dspy.GRPO` — online RL alignment. On the roadmap, not in scope today.
-- Multi-turn streaming — `dspy.streamify` exists; not wired in.
-- Native MLflow tracing integration is wired (opt-in via `MLFLOW_TRACKING_URI`).
+- Native multi-turn chat. The OpenAI-compatible endpoint folds earlier turns
+  into one prompt.
+
+Already wired: token streaming through `dspy.streamify`
+(`POST /api/v1/query/stream`), and MLflow tracing when `MLFLOW_TRACKING_URI` is
+set.

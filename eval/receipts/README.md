@@ -7,8 +7,10 @@
 
 Committed proof artifacts from the optimizer. Each `scripts/optimize.py` run
 writes `<domain>-<optimizer>.json` here with the **held-out** baseline and
-compiled scores, the delta, the LM used, and the split sizes. The current
-`math-miprov2.json` (verbatim) — a real **+0.18** held-out win:
+compiled scores, the delta, the LM used, and the split sizes; receipts written
+since 2026-12-26 also carry the date, 95% Wilson intervals, and how many model calls
+failed during compilation. The current
+`math-miprov2.json` (verbatim) — **+0.18** held-out, from one run:
 
 ```json
 {
@@ -27,8 +29,9 @@ compiled scores, the delta, the LM used, and the split sizes. The current
 
 The honesty bit: the *first* committed receipt for this domain was a **−0.13**
 on a 15-item holdout — MIPROv2 looked like it hurt. We kept that negative
-receipt as-is while it stood; it turned out to be a small-sample artifact, and a
-larger 50/50 split revealed the real +0.18 win. Commit whatever the run
+receipt as-is while it stood, and replaced it when a larger 50/50 split gave
++0.18. That is also a single run, whose intervals (0.48–0.74 and 0.67–0.89)
+overlap. Commit whatever the run
 produces — a recorded loss is data, a massaged win is not.
 
 Because the score is measured on `holdout` (data the optimizer never trained
@@ -48,6 +51,6 @@ README receipt table. **Commit whatever the run produces — including a
 non-positive delta.** A committed "no improvement yet" is a real result; a
 doctored positive one is not.
 
-> First committed receipt: `math-miprov2.json` (2026-06-04, `gpt-4o-mini`) — a
-> **−0.13 holdout delta**. MIPROv2 light did not beat the baseline; committed
-> as-is per the policy above. See the README "Eval gate & receipts" section.
+> The first receipt committed as `math-miprov2.json` (2026-06-04, `gpt-4o-mini`)
+> was a **−0.13 holdout delta**. The file now holds the later measurement; the
+> original is in git history.

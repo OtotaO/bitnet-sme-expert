@@ -20,6 +20,8 @@ Env knobs:
 * ``CODE_SANDBOX_ENABLED`` — ``1`` to enable, anything else (default) to keep
   the ChainOfThought path.
 * ``CODE_SANDBOX_MAX_ITERS`` — ReAct loop budget; defaults to ``3``.
+* ``CODE_SANDBOX_TIMEOUT_S`` — wall-clock limit per execution; defaults to ``30``.
+  DSPy's interpreter has none, so ``while True`` would hold a worker forever.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 
 import dspy
 
@@ -100,10 +103,33 @@ def _python_exec(code: str) -> str:
         from dspy import PythonInterpreter
     except ImportError as exc:
         return f"[execution error] PythonInterpreter unavailable: {exc}"
+    timeout = _env_int("CODE_SANDBOX_TIMEOUT_S", 30)
+    timed_out = threading.Event()
     try:
         with PythonInterpreter() as interp:
-            return interp(code)
+
+            def _kill() -> None:
+                timed_out.set()
+                process = interp.deno_process
+                if process is not None:
+                    process.kill()
+
+            watchdog = threading.Timer(timeout, _kill)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                output = interp(code)
+            finally:
+                watchdog.cancel()
+                # Leaving the block asks Deno to stop and waits with no limit, which
+                # a snippet can outlast (a pending timer is enough). It is done: kill it.
+                if interp.deno_process is not None:
+                    interp.deno_process.kill()
+                    interp.deno_process.wait()
+        return "" if output is None else str(output)
     except Exception as exc:
+        if timed_out.is_set():
+            return f"[execution error] timed out after {timeout}s"
         return f"[execution error] {type(exc).__name__}: {exc}"
 
 
@@ -111,12 +137,15 @@ def _sandbox_enabled() -> bool:
     return os.environ.get("CODE_SANDBOX_ENABLED", "0").lower() in {"1", "true", "yes"}
 
 
-def _max_iters() -> int:
-    raw = os.environ.get("CODE_SANDBOX_MAX_ITERS", "3")
+def _env_int(name: str, default: int) -> int:
     try:
-        return max(1, int(raw))
+        return max(1, int(os.environ.get(name, default)))
     except ValueError:
-        return 3
+        return default
+
+
+def _max_iters() -> int:
+    return _env_int("CODE_SANDBOX_MAX_ITERS", 3)
 
 
 class CodeProgram(dspy.Module):

@@ -6,15 +6,18 @@ This checklist is **must-pass** before cutting any production release.
 
 - [ ] **CI green**
   - All required workflows pass on the release commit (tests, lint, build).
-  - No required check is in pending, neutral, or skipped state.
+  - No required check is in pending, neutral, or skipped state. The `eval` job
+    passes without scoring anything when there is no `OPENAI_API_KEY` secret: open
+    it and confirm it ran.
 
 - [ ] **Security scan clean**
   - Dependency and static security scans report no unresolved high/critical findings.
   - Any accepted risk has a documented waiver with expiration date.
 
 - [ ] **Migration validation**
-  - Database/schema migrations run successfully in a production-like environment.
-  - Forward migration and application startup verification are completed.
+  - There is no migration tool: startup creates missing tables and never alters
+    existing ones. A release that changes a model needs its `ALTER` written and tested.
+  - Application startup against a copy of production data is verified.
 
 - [ ] **Rollback test**
   - A rollback procedure is executed in staging (application and schema where applicable).

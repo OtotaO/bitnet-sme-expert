@@ -1,9 +1,8 @@
 """Retrieval tests.
 
 The unit tests use ``deterministic_stub_embedder`` so they don't have to pull
-BGE-M3 (~2 GB) from HF. The integration test exercising real LanceDB writes
-+ reads is gated behind ``RUN_RAG=1`` and the ``lancedb`` import — the
-default CI run skips it cleanly.
+BGE-M3 (~2 GB) from HF. The integration tests write and read a real LanceDB index
+and run a tiny checkpoint of the BGE architecture; they need the ``[rag]`` extra.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -75,16 +75,53 @@ def test_general_program_plain_when_rag_disabled(monkeypatch: pytest.MonkeyPatch
     assert isinstance(program.predict, dspy.ChainOfThought)
 
 
+def _stub_retriever(program: object, *docs: Document) -> None:
+    class Stub:
+        def search(self, query: str, k: int = 5) -> list[Document]:
+            return list(docs)
+
+    program.retriever = Stub()  # type: ignore[attr-defined]
+
+
+def test_retrieved_passages_reach_the_response_sources() -> None:
+    """The docs promise ``sources`` when RAG is on; nothing used to fill it."""
+    import dspy
+
+    from app.dspy_modules.general_module import GeneralProgram
+    from app.experts import GeneralExpert
+
+    program = GeneralProgram()
+    _stub_retriever(program, Document(text="Paris.", source="facts.md", score=0.9))
+
+    def react(question: str) -> dspy.Prediction:
+        program._retrieve_tool(query=question)
+        program._retrieve_tool(query=question)  # a second look at the same passage
+        return dspy.Prediction(answer="Paris", confidence=0.8)
+
+    program.predict = react
+    formatted = GeneralExpert()._format_prediction(program(question="capital of France?"))
+    assert [s["source"] for s in formatted["sources"]] == ["facts.md"]
+
+
+def test_missing_index_disables_rag_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The table opened lazily, so a missing index failed every question instead."""
+    pytest.importorskip("lancedb")
+    from app.retrieval import build_retriever
+
+    monkeypatch.setenv("RAG_ENABLED", "1")
+    monkeypatch.setenv("RAG_INDEX_PATH", str(tmp_path / "absent"))
+    assert build_retriever() is None
+
+
 # ---------------------------------------------------------------------------
-# Integration: actual LanceDB round-trip — skipped unless RUN_RAG=1 set AND
-# lancedb is installed. Keeps default CI from pulling pyarrow + lancedb.
+# Integration: a real LanceDB round-trip with a stub embedder. Needs the [rag]
+# extra but no model download, so CI runs it; skipping it is how a broken hybrid
+# query went unnoticed.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    os.environ.get("RUN_RAG") != "1",
-    reason="Set RUN_RAG=1 to exercise the live LanceDB roundtrip.",
-)
 def test_lancedb_roundtrip(tmp_path) -> None:
     pytest.importorskip("lancedb")
     pytest.importorskip("pyarrow")
@@ -125,9 +162,88 @@ def test_lancedb_roundtrip(tmp_path) -> None:
     sources = {d.source for d in results}
     assert "facts.md" in sources
 
+    # Re-indexing replaces the table instead of appending to it.
+    create_or_replace_table(tmp_path, rows[:1], _Embedder(), table_name="documents")
+    assert len(LanceDBRetriever(tmp_path, _Embedder()).search("Paris", k=5)) == 1
+
     # Sanity: every result has the JSON-decoded metadata, not the raw string.
     for doc in results:
         assert isinstance(doc.metadata, dict)
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """An untrained XLM-RoBERTa, the architecture of both BGE models, saved to disk."""
+    pytest.importorskip("sentence_transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import (
+        PreTrainedTokenizerFast,
+        XLMRobertaConfig,
+        XLMRobertaForSequenceClassification,
+    )
+
+    words = ["<s>", "<pad>", "</s>", "<unk>", "paris", "france", "capital", "python"]
+    raw = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    raw.pre_tokenizer = pre_tokenizers.Whitespace()
+    raw.post_processor = processors.TemplateProcessing(
+        single="<s> $A </s>",
+        pair="<s> $A </s> </s> $B </s>",
+        special_tokens=[("<s>", 0), ("</s>", 2)],
+    )
+    path = tmp_path_factory.mktemp("tiny")
+    PreTrainedTokenizerFast(
+        tokenizer_object=raw,
+        bos_token="<s>",
+        eos_token="</s>",
+        cls_token="<s>",
+        sep_token="</s>",
+        pad_token="<pad>",
+        unk_token="<unk>",
+        model_max_length=512,
+    ).save_pretrained(path)
+    config = XLMRobertaConfig(
+        vocab_size=len(words),
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=16,
+        max_position_embeddings=600,
+        num_labels=1,
+        pad_token_id=1,
+    )
+    XLMRobertaForSequenceClassification(config).save_pretrained(path)
+    return str(path)
+
+
+def test_the_real_models_run_with_the_locked_libraries(tiny_checkpoint: str) -> None:
+    """Reranking failed on every question: its library called a removed API."""
+    from app.retrieval.embedder import BGEM3Embedder
+    from app.retrieval.reranker import BGEReranker
+
+    vectors = BGEM3Embedder(tiny_checkpoint, device="cpu")(["paris france", "python"])
+    assert [len(v) for v in vectors] == [16, 16]
+    assert sum(x * x for x in vectors[0]) == pytest.approx(1.0, abs=1e-4)
+
+    docs = [Document(text=t, source=t) for t in ("python", "paris " * 900, "capital")]
+    ranked = BGEReranker(tiny_checkpoint, device="cpu").rerank("france capital", docs, top_k=3)
+    assert {d.source for d in ranked} == {d.source for d in docs}
+    scores = [d.score for d in ranked]
+    assert scores == sorted(scores, reverse=True)
+    assert len(BGEReranker(tiny_checkpoint, device="cpu").rerank("france", docs[:1])) == 1
+
+
+def test_a_failing_reranker_keeps_the_fused_order(tmp_path: Path) -> None:
+    pytest.importorskip("lancedb")
+    from app.retrieval.lancedb_store import LanceDBRetriever, create_or_replace_table
+
+    class Broken:
+        def rerank(self, query: str, docs: object, top_k: int) -> list[Document]:
+            raise RuntimeError("no weights")
+
+    embed = deterministic_stub_embedder(dim=8)
+    rows = [{"id": str(i), "text": f"fact {i}", "source": "s", "metadata": {}} for i in range(4)]
+    create_or_replace_table(tmp_path, rows, embed, table_name="documents")
+    assert len(LanceDBRetriever(tmp_path, embed, reranker=Broken()).search("fact 1", k=2)) == 2
 
 
 def test_retriever_protocol_recognizes_stub() -> None:

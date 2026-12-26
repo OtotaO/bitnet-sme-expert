@@ -11,16 +11,17 @@ What it does:
 
 1. Spins a Modal H100 (or H100:2 / A100-80GB, configurable).
 2. Pulls the base model into a persistent Modal Volume (cached across runs).
-3. Runs LoRA SFT with Unsloth + TRL ``SFTConfig`` — same config dataclass the
-   API exposes via ``app/services/fine_tuning.py``.
-4. Pushes the resulting LoRA adapter to a HF repo of your choice.
+3. Runs LoRA SFT with Unsloth + TRL ``SFTConfig``, with the same defaults as
+   ``app/services/fine_tuning.py``.
+4. Pushes the resulting LoRA adapter to a private HF repo of your choice. It is an
+   adapter, not a merged model: merge it before serving it as ``MODEL_NAME``.
 
 The dataset is expected to be a HF dataset with either a ``text`` column or
 ``instruction`` + ``response`` columns (matching ``FineTuningService.load_dataset``).
 
 This is the Modal-substrate sibling of the local-machine path in
-``app/services/fine_tuning.py``. The two share the ``TrainingConfig`` dataclass
-so the same knobs work whether you train on a workstation or on Modal.
+``app/services/fine_tuning.py``. The script is self-contained (Modal ships only
+this file), so a change to the defaults there has to be repeated here.
 """
 
 from __future__ import annotations
@@ -49,14 +50,13 @@ image = (
     .pip_install(
         "unsloth>=2025.10",
         "transformers>=4.46",
-        "trl>=0.12",
+        "trl>=0.13",
         "peft>=0.13",
         "accelerate>=1.0",
         "datasets>=3.0",
-        "huggingface_hub[hf_transfer]>=0.27",
+        "huggingface_hub>=0.27",
         "torch>=2.5",
     )
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
 )
 
 
@@ -88,11 +88,12 @@ def train(
     Returns the local output path inside the Modal Volume. If ``output_repo``
     is set, the adapter is also pushed to that HF repo (creates if missing).
     """
+    # Unsloth patches trl and transformers on import, so it has to come first.
+    from unsloth import FastLanguageModel  # isort: skip
     import torch
     from datasets import load_dataset
     from huggingface_hub import HfApi
     from trl import SFTConfig, SFTTrainer
-    from unsloth import FastLanguageModel
 
     if not dataset_repo:
         raise ValueError("--dataset-repo is required")
@@ -160,7 +161,7 @@ def train(
         report_to="none",
     )
 
-    trainer = SFTTrainer(model=model, tokenizer=tokenizer, train_dataset=ds, args=sft_config)
+    trainer = SFTTrainer(model=model, processing_class=tokenizer, train_dataset=ds, args=sft_config)
     print("[modal_finetune] training")
     trainer.train()
     trainer.save_model(out_dir)

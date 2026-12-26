@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: lint
@@ -26,7 +29,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync deps
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: Ruff (lint)
         run: uv run ruff check app tests scripts
@@ -36,7 +39,9 @@ jobs:
 
       - name: Mypy
         run: uv run mypy app
-        continue-on-error: true  # Type coverage tightens incrementally.
+
+      - name: README receipt table matches eval/receipts
+        run: uv run python scripts/write_eval_receipt.py --check
 
   test:
     name: test
@@ -54,7 +59,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync deps
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: Run unit tests
         run: uv run pytest tests --ignore=tests/eval --cov=app --cov-report=xml
@@ -66,6 +71,23 @@ jobs:
           name: coverage
           path: coverage.xml
 
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Static scan and locked-dependency audit
+        run: ./scripts/security_audit.sh
+
   build-container:
     name: build-container
     runs-on: ubuntu-latest
@@ -75,3 +97,32 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - name: Build production image
         run: docker build --target production -t dspy-sme-expert:ci .
+
+      # Building proves little: start it the way production does (non-root, four
+      # workers, auth enforced) and make it answer.
+      - name: Smoke-test the image
+        run: |
+          docker run -d --name sme -p 8000:8000 \
+            -e ENVIRONMENT=production \
+            -e JWT_SECRET_KEY="$(openssl rand -hex 32)" \
+            -e ALLOWED_ORIGINS=https://app.example.com \
+            dspy-sme-expert:ci
+          trap 'docker logs --tail 60 sme' ERR
+          timeout 90 sh -c 'until curl -fsS localhost:8000/health/ready; do sleep 2; done'
+          for _ in 1 2 3 4 5 6 7 8; do
+            curl -fsS localhost:8000/api/v1/query -H 'content-type: application/json' \
+              -d '{"question": "1/2 + 1/3", "domain": "math"}' | grep -q '"response":"5/6'
+          done
+          curl -fsS localhost:8000/api/v1/feedback -H 'content-type: application/json' \
+            -d '{"query_id": "qry_ci", "rating": 5}' | grep -q '"success":true'
+          # Summed across workers, whichever one answers the scrape.
+          curl -fsS localhost:8000/metrics | grep 'http_requests_total{.*path="/api/v1/query"' | grep -q ' 8.0$'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/api/v1/training/jobs)" = 401
+
+      # The only place the Deno/Pyodide sandbox runs for real.
+      - name: Run code in the sandbox variant
+        run: |
+          docker build --build-arg INSTALL_DENO=1 --target production -t dspy-sme-expert:deno .
+          docker run --rm -e CODE_SANDBOX_TIMEOUT_S=120 dspy-sme-expert:deno python -c \
+            "from app.dspy_modules.code_module import _python_exec; print(_python_exec('print(6 * 7)'))" \
+            | tee /dev/stderr | grep -qx 42

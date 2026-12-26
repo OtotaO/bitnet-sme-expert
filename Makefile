@@ -1,5 +1,5 @@
 # dspy-sme-expert — Makefile (uv-based)
-.PHONY: help install dev test test-eval lint format check build run optimize-math optimize-code optimize-general optimize-code-exec optimize-math-gepa demo-offline mcp-http eval-receipt bitnet-setup bitnet-serve bitnet-demo modal-deploy modal-serve modal-finetune rag-install rag-index rag-up rag-clean clean
+.PHONY: help install dev test test-eval lint format audit check build run optimize-math optimize-code optimize-general optimize-code-exec optimize-math-gepa demo-offline mcp-http eval-receipt bitnet-setup bitnet-serve bitnet-demo modal-deploy modal-serve modal-finetune rag-install rag-index rag-up rag-clean clean
 
 help: ## Show this help message
 	@echo "dspy-sme-expert — Development Commands"
@@ -16,11 +16,11 @@ demo-offline: ## Run the full stack against a stand-in LLM (no provider keys)
 mcp-http: ## Serve the MCP server over streamable HTTP on 127.0.0.1:8765
 	uv run dspy-sme-mcp --transport streamable-http
 
-dev: ## Run the FastAPI server with hot reload
-	uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+dev: ## Run the server with hot reload (HOST, PORT from .env)
+	uv run dspy-sme serve --reload
 
-run: ## Run the server (production-style, no reload)
-	uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+run: ## Run the server without reload (HOST, PORT, WORKERS from .env)
+	uv run dspy-sme serve
 
 test: ## Run unit tests (no LM calls)
 	uv run pytest tests --ignore=tests/eval -v
@@ -36,6 +36,9 @@ lint: ## Ruff + mypy
 format: ## Format with ruff
 	uv run ruff format app tests scripts
 	uv run ruff check --fix app tests scripts
+
+audit: ## Bandit + known-vulnerability audit of uv.lock (needs network)
+	./scripts/security_audit.sh
 
 check: lint test ## All checks
 
@@ -73,19 +76,16 @@ bitnet-demo: ## Measure tok/s through the DSPy path against a running server + w
 
 # Agentic Hybrid RAG -------------------------------------------------------
 rag-install: ## Install the [rag] extra (lancedb + BGE-M3 + reranker)
-	uv sync --extra rag
+	uv sync --inexact --extra rag
 
-rag-index: ## Build the LanceDB index from rag/corpus/ (default starter corpus)
-	uv run python scripts/build_rag_index.py \
-		--source-dir rag/corpus \
-		--index-path rag/index
+rag-index: ## Build the LanceDB index from rag/corpus/ (honors RAG_INDEX_PATH etc.)
+	uv run python scripts/build_rag_index.py --source-dir rag/corpus
 
 rag-up: rag-install rag-index ## Install [rag] + build the default index in one shot
 	@echo ""
-	@echo "RAG index ready at rag/index."
-	@echo "Run with: RAG_ENABLED=1 RAG_INDEX_PATH=rag/index make dev"
+	@echo "RAG index ready. Run with: RAG_ENABLED=1 make dev"
 
-rag-clean: ## Drop the local RAG index (forces a rebuild on next run)
+rag-clean: ## Drop the default RAG index, rag/index
 	rm -rf rag/index
 
 # Modal (hosted vLLM + fine-tuning) ----------------------------------------

@@ -1,7 +1,7 @@
 # Environment variables — dspy-sme-expert
 
-Every behavior change in this project is an env-var flip. No config files,
-no YAML, no profiles. The full set is documented inline in `.env.example`;
+Every behavior change in this project is an env-var flip. No YAML, no
+profiles; a `.env` file is read if present. `.env.example` documents the rest;
 this is the cheat sheet.
 
 ## Core service
@@ -10,6 +10,9 @@ this is the cheat sheet.
 |---|---|---|
 | `ENVIRONMENT` | `development` | One of `development`/`testing`/`staging`/`production`. |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Where uvicorn binds. |
+| `REQUIRE_AUTH_FOR_QUERIES` | `False` | `True` requires a bearer token on the question-answering routes. |
+| `RATE_LIMIT` | `100/minute` | Per client IP, on question-answering and feedback routes. |
+| `REDIS_URL` | _(unset)_ | Shares rate limits between workers. |
 | `LOG_LEVEL` | `INFO` | Standard Python levels. |
 | `LOG_FORMAT` | `json` | `json` or `text`. Structured logging is JSON by default. |
 
@@ -39,6 +42,7 @@ BITNET_DUMMY_KEY=local          # bitnet.cpp ignores the value
 |---|---|---|
 | `CODE_SANDBOX_ENABLED` | `0` | `1` flips CodeExpert from ChainOfThought to ReAct + Pyodide sandbox. Requires Deno on PATH. |
 | `CODE_SANDBOX_MAX_ITERS` | `3` | ReAct loop budget. |
+| `CODE_SANDBOX_TIMEOUT_S` | `30` | A snippet running longer is killed. |
 
 ## GeneralExpert RAG
 

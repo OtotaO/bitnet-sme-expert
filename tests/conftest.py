@@ -16,6 +16,8 @@ import pytest
 # Make sure config is loaded against a known-safe env before app modules import.
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+# Tests switch authentication on; enforcing it requires a real-looking secret.
+os.environ.setdefault("JWT_SECRET_KEY", "unit-test-signing-key-0123456789abcdef")
 # The limiter reads this flag on each request. Tests opt out so a tight
 # RATE_LIMIT in the environment cannot flake the suite.
 os.environ.setdefault("ENABLE_RATE_LIMITING", "false")

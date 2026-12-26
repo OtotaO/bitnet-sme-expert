@@ -25,7 +25,7 @@ def _serve(args: argparse.Namespace) -> int:
         host=args.host or settings.API_HOST,
         port=args.port or settings.API_PORT,
         reload=args.reload,
-        workers=args.workers,
+        workers=args.workers or settings.API_WORKERS,
     )
     return 0
 
@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--reload", action="store_true")
-    p_serve.add_argument("--workers", type=int, default=1)
+    p_serve.add_argument("--workers", type=int, default=None, help="default: $WORKERS")
     p_serve.set_defaults(func=_serve)
 
     p_q = sub.add_parser("query", help="One-shot query against an expert")

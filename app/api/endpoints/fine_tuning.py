@@ -21,7 +21,8 @@ from app.models.training import TrainingJob, TrainingStatus
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# In-memory store; swap for Redis or DB in production.
+# In-memory, so jobs are visible only to the worker process that started them and
+# are lost on restart. Run the service with one worker when using these endpoints.
 _active_jobs: dict[str, TrainingJob] = {}
 
 
@@ -38,12 +39,12 @@ class FineTuningRequest(BaseModel):
     )
     dataset_path: str = Field(..., description="Path to the training dataset")
     output_dir: str | None = Field(None, description="Output directory")
-    max_seq_length: int = Field(2048)
-    batch_size: int = Field(2)
-    num_train_epochs: int = Field(1)
-    learning_rate: float = Field(2e-4)
-    lora_rank: int = Field(16)
-    lora_alpha: int = Field(16)
+    max_seq_length: int = Field(2048, ge=128, le=131_072)
+    batch_size: int = Field(2, ge=1, le=256)
+    num_train_epochs: int = Field(1, ge=1, le=100)
+    learning_rate: float = Field(2e-4, gt=0, le=1)
+    lora_rank: int = Field(16, ge=1, le=512)
+    lora_alpha: int = Field(16, ge=1, le=1024)
 
 
 class FineTuningResponse(BaseModel):
@@ -66,7 +67,7 @@ class TrainingJobStatusResponse(BaseModel):
 def _run_training_job(job_id: str, request: FineTuningRequest) -> None:
     """Background task — synchronous because the trainer holds the GPU."""
     job = _active_jobs[job_id]
-    job.status = TrainingStatus.RUNNING.value
+    job.status = TrainingStatus.RUNNING
     job.start_time = _now()
     try:
         from app.services.fine_tuning import FineTuningService, TrainingConfig
@@ -83,11 +84,11 @@ def _run_training_job(job_id: str, request: FineTuningRequest) -> None:
             lora_alpha=request.lora_alpha,
         )
         FineTuningService(cfg).train()
-        job.status = TrainingStatus.COMPLETED.value
+        job.status = TrainingStatus.COMPLETED
         job.metrics = {"output_dir": cfg.output_dir, "model_name": request.model_name}
     except Exception as exc:
         logger.exception("finetune.failed", extra={"job_id": job_id})
-        job.status = TrainingStatus.FAILED.value
+        job.status = TrainingStatus.FAILED
         job.error = str(exc)
     finally:
         job.end_time = _now()

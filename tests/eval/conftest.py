@@ -1,48 +1,10 @@
-"""Eval-specific fixtures: gold dataset loaders and shared metrics.
-
-The baseline ``*_examples`` fixtures resolve to the **holdout** split — the
-honest measure of generalization, since the optimizer only ever sees ``train``.
-``*_trainset`` fixtures are provided for tests that need the compile set.
-"""
+"""Gate for the eval tests: they call a real model."""
 
 from __future__ import annotations
 
 import os
 
-import dspy
 import pytest
-
-from tests.eval.loader import load_split
-
-
-@pytest.fixture(scope="session")
-def math_examples() -> list[dspy.Example]:
-    return load_split("math", "holdout")
-
-
-@pytest.fixture(scope="session")
-def code_examples() -> list[dspy.Example]:
-    return load_split("code", "holdout")
-
-
-@pytest.fixture(scope="session")
-def general_examples() -> list[dspy.Example]:
-    return load_split("general", "holdout")
-
-
-@pytest.fixture(scope="session")
-def math_trainset() -> list[dspy.Example]:
-    return load_split("math", "train")
-
-
-@pytest.fixture(scope="session")
-def code_trainset() -> list[dspy.Example]:
-    return load_split("code", "train")
-
-
-@pytest.fixture(scope="session")
-def general_trainset() -> list[dspy.Example]:
-    return load_split("general", "train")
 
 
 def pytest_collection_modifyitems(config, items) -> None:

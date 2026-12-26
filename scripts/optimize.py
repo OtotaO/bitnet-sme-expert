@@ -15,21 +15,25 @@ The metric callables and gold sets are reused from ``tests/eval``.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import dspy
+from dspy.utils.callback import BaseCallback
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
-from app.llm import configure_dspy, get_lm
+from app.llm import ROLES, configure_dspy, get_lm, sampling
+from scripts.run_eval import disable_fallbacks, evaluate_items, wilson_interval
 from tests.eval.exec import code_exec_metric
 from tests.eval.loader import load_split
-from tests.eval.test_eval import code_metric, general_metric, math_metric, to_fraction
+from tests.eval.test_eval import code_metric, general_metric, math_metric
 
 COMPILED_DIR = ROOT / "compiled"
 COMPILED_DIR.mkdir(exist_ok=True)
@@ -51,8 +55,25 @@ DOMAINS: dict[str, dict] = {
 
 
 def _baseline(program: dspy.Module, devset: list[dspy.Example], metric) -> float:
-    evaluator = dspy.Evaluate(devset=devset, num_threads=4, display_progress=True)
-    return to_fraction(evaluator(program, metric=metric))
+    scored = evaluate_items(program, devset, metric)
+    return sum(score for _example, score in scored) / len(scored)
+
+
+class LMErrorCounter(BaseCallback):
+    """Counts failed model calls while compiling.
+
+    DSPy scores them as wrong answers when it compares candidates. One is no reason to
+    throw away a paid run, but the receipt has to say so.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self._lock = threading.Lock()
+
+    def on_lm_end(self, call_id, outputs, exception=None) -> None:
+        if exception is not None:
+            with self._lock:
+                self.count += 1
 
 
 def _optimize_miprov2(program, devset, metric, auto: str):
@@ -62,13 +83,13 @@ def _optimize_miprov2(program, devset, metric, auto: str):
     return optimizer.compile(program, trainset=devset)
 
 
-def _optimize_gepa(program, devset, metric, reflection_lm: str):
+def _optimize_gepa(program, devset, metric, auto: str, reflection_lm: dspy.LM):
     from dspy.teleprompt import GEPA
 
     optimizer = GEPA(
         metric=metric,
-        reflection_lm=dspy.LM(reflection_lm, max_tokens=2048),
-        auto="light",
+        reflection_lm=reflection_lm,
+        auto=auto,
     )
     return optimizer.compile(program, trainset=devset)
 
@@ -85,10 +106,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    # Pin temperature=0 so the baseline-vs-compiled delta is reproducible and a
-    # win/loss isn't sampling noise. Honored by app/llm.py:_resolve_spec.
-    for role in ("router", "math", "code", "general"):
+    # Pin temperature=0 to take most sampling noise out of the baseline-vs-compiled
+    # delta. It does not make hosted models deterministic, hence the intervals below. Honored by app/llm.py:_resolve_spec.
+    for role in ROLES:
         os.environ.setdefault(f"DSPY_LM_{role.upper()}_TEMPERATURE", "0.0")
+    disable_fallbacks()
 
     configure_dspy(enable_mlflow=False)
     spec = DOMAINS[args.domain]
@@ -110,15 +132,30 @@ def main() -> int:
     lm = get_lm(role)
     print(f"LM ({role} role): {getattr(lm, 'model', 'unknown')}")
 
+    # Checked before the baseline is paid for: GEPA only logs a failing reflection
+    # model, and then runs to the end without proposing anything.
+    reflection_lm = dspy.LM(
+        args.reflection_lm, **sampling(args.reflection_lm, max_tokens=16_000, temperature=1.0)
+    )
+
+    if args.optimizer == "gepa":
+        reflection_lm("Reply with OK.")
+
     baseline_program = program_cls()
     with dspy.context(lm=lm):
         baseline_score = _baseline(baseline_program, holdout, metric)
         print(f"Baseline holdout score: {baseline_score:.4f}")
 
-        if args.optimizer == "miprov2":
-            compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
-        else:
-            compiled = _optimize_gepa(baseline_program, trainset, metric, args.reflection_lm)
+        errors = LMErrorCounter()
+        with dspy.context(callbacks=[errors]):
+            if args.optimizer == "miprov2":
+                compiled = _optimize_miprov2(baseline_program, trainset, metric, args.auto)
+            else:
+                compiled = _optimize_gepa(
+                    baseline_program, trainset, metric, args.auto, reflection_lm
+                )
+        if errors.count:
+            print(f"WARNING: {errors.count} model calls failed during compilation.")
 
         optimized_score = _baseline(compiled, holdout, metric)
     print(f"Optimized holdout score: {optimized_score:.4f}")
@@ -130,7 +167,13 @@ def main() -> int:
     compiled.save(str(output))
     print(f"Saved compiled program to {output}")
 
+    n = len(holdout)
+
+    def interval(score: float) -> list[float]:
+        return [round(bound, 4) for bound in wilson_interval(round(score * n), n)]
+
     summary = {
+        "date": dt.datetime.now(dt.UTC).date().isoformat(),
         "domain": args.domain,
         "optimizer": args.optimizer,
         "auto": args.auto,
@@ -140,7 +183,11 @@ def main() -> int:
         "optimized": optimized_score,
         "delta": optimized_score - baseline_score,
         "n_train": len(trainset),
-        "n_holdout": len(holdout),
+        "n_holdout": n,
+        "compile_lm_errors": errors.count,
+        # 95% Wilson intervals. When they overlap, one run does not settle it.
+        "baseline_ci95": interval(baseline_score),
+        "optimized_ci95": interval(optimized_score),
     }
     RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
     receipt = RECEIPTS_DIR / f"{args.domain}-{args.optimizer}.json"

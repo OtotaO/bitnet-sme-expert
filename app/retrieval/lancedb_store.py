@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .base import Document, Retriever
+from .base import Document
 from .embedder import Embedder
 from .reranker import IdentityReranker, Reranker
 
@@ -57,20 +57,19 @@ class LanceDBRetriever:
         self.reranker = reranker or IdentityReranker()
         self.table_name = table_name
         self.prefetch_k = prefetch_k
-        self._db: object | None = None
-        self._table: object | None = None
+        self._table: Any = None
 
     # ------------------------------------------------------------------
     # Lazy init — keeps lancedb out of the import path until used.
     # ------------------------------------------------------------------
 
-    def _ensure_table(self) -> object:
+    def open(self) -> Any:
+        """Open the table; raises if the index or the ``[rag]`` extra is missing."""
         if self._table is not None:
             return self._table
         import lancedb
 
-        self._db = lancedb.connect(self.db_path)
-        self._table = self._db.open_table(self.table_name)  # type: ignore[union-attr]
+        self._table = lancedb.connect(self.db_path).open_table(self.table_name)
         return self._table
 
     # ------------------------------------------------------------------
@@ -79,24 +78,26 @@ class LanceDBRetriever:
 
     def search(self, query: str, k: int = 5) -> Sequence[Document]:
         """Hybrid retrieve → optional rerank → top-k."""
-        table = self._ensure_table()
+        table = self.open()
         query_vec = self.embedder([query])[0]
 
         # LanceDB hybrid search: dense (vector) + FTS (BM25) with RRF fusion.
         # ``query_type="hybrid"`` requires an FTS index on ``text``; the
         # ingest script enforces that.
         results = (
-            table.search(  # type: ignore[attr-defined]
-                query=(query_vec, query),
-                query_type="hybrid",
-                vector_column_name="vector",
-                fts_columns="text",
-            )
+            table.search(query_type="hybrid", vector_column_name="vector", fts_columns="text")
+            .vector(query_vec)
+            .text(query)
             .limit(self.prefetch_k)
             .to_list()
         )
         docs = [self._row_to_doc(row) for row in results]
-        return self.reranker.rerank(query, docs, top_k=k)
+        try:
+            return self.reranker.rerank(query, docs, top_k=k)
+        except Exception:
+            # Reranking only reorders; the fused order is still a good answer.
+            logger.exception("rag.rerank.failed")
+            return docs[:k]
 
     @staticmethod
     def _row_to_doc(row: dict[str, Any]) -> Document:
@@ -166,16 +167,9 @@ def create_or_replace_table(
     )
 
     db = lancedb.connect(str(db_path))
-    if table_name in db.table_names():
-        db.drop_table(table_name)
-    table = db.create_table(table_name, data=enriched, schema=schema)
+    table = db.create_table(table_name, data=enriched, schema=schema, mode="overwrite")
     table.create_fts_index("text", replace=True)
     logger.info(
         "rag.ingest.done",
         extra={"db_path": str(db_path), "table": table_name, "rows": len(enriched), "dim": dim},
     )
-
-
-# Help static type checkers see the Protocol conformance.
-_: Retriever = LanceDBRetriever.__new__(LanceDBRetriever)
-del _

@@ -19,8 +19,13 @@ from __future__ import annotations
 
 import dspy
 from dspy.utils.exceptions import AdapterParseError
+from pydantic import ValidationError
 
 from app.llm import get_lm
+
+# How DSPy reports output that does not fit the signature: no such fields, or a value
+# of the wrong type (``confidence: high``). Both are the model's failure, not an outage.
+UNPARSEABLE = (AdapterParseError, ValidationError)
 
 
 class JudgeAnswer(dspy.Signature):
@@ -59,7 +64,7 @@ def general_judge_metric(example: dspy.Example, prediction: dspy.Prediction, *_,
                 accepted_answers=list(example.must_contain),
                 candidate_answer=answer,
             )
-    except AdapterParseError:
+    except UNPARSEABLE:
         # An unparseable verdict is not evidence the answer was right. Anything
         # else (auth, rate limit, outage) propagates: a broken judge must fail
         # the run as an error, not report a believable score of 0.

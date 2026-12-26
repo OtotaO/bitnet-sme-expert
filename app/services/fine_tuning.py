@@ -1,8 +1,9 @@
 """Supervised fine-tuning with Unsloth + TRL.
 
 This module wraps the current (2026) Unsloth + TRL API for LoRA/QLoRA SFT.
-Heavy dependencies live in the ``[finetune]`` extra; import-failure is handled
-lazily so the main DSPy service starts even when these aren't installed.
+Heavy dependencies live in the ``[finetune]`` extra, plus ``unsloth`` itself, which
+has to be installed separately to match the local CUDA version. All are imported
+lazily, so the main DSPy service starts without them.
 
 Highlights of the modernized pipeline:
 
@@ -116,8 +117,15 @@ class FineTuningService:
         if self._initialized:
             return self.model, self.tokenizer
 
+        try:
+            from unsloth import FastLanguageModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Fine-tuning needs `unsloth`, which is not part of the [finetune] extra "
+                "because its build must match your CUDA version. See "
+                "https://unsloth.ai/docs for the install command."
+            ) from exc
         import torch
-        from unsloth import FastLanguageModel
 
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         logger.info(
@@ -184,9 +192,11 @@ class FineTuningService:
     # ------------------------------------------------------------------
 
     def train(self) -> None:
+        # Unsloth patches trl and transformers on import, so it has to come first;
+        # load_model() imports it.
+        self.load_model()
         from trl import SFTConfig, SFTTrainer
 
-        self.load_model()
         dataset = self.load_dataset()
 
         sft_config = SFTConfig(
@@ -215,7 +225,7 @@ class FineTuningService:
 
         self.trainer = SFTTrainer(
             model=self.model,
-            tokenizer=self.tokenizer,
+            processing_class=self.tokenizer,
             train_dataset=dataset,
             args=sft_config,
         )

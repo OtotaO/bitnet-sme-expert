@@ -17,6 +17,8 @@ Graders (see ``tests/eval/``):
   limited subprocess on this machine, which is why it is an explicit opt-in.
 * ``--general-metric needle`` (default) matches gold needles as words;
   ``judge`` asks an LLM judge (``DSPY_LM_JUDGE``).
+* ``--compiled`` scores ``compiled/<domain>.json`` (what a server with that file
+  serves) instead of the program as written. CI scores the latter.
 * ``--gate point`` (default) passes when the score meets the threshold;
   ``lower`` requires the 95% Wilson *lower bound* to meet it — the honest gate
   when you can afford the larger N it needs.
@@ -48,9 +50,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.dspy_modules import CodeProgram, GeneralProgram, MathProgram
-from app.llm import configure_dspy, get_lm
+from app.llm import ROLES, configure_dspy, get_lm
 from tests.eval.exec import code_exec_metric
-from tests.eval.judge import general_judge_metric
+from tests.eval.judge import UNPARSEABLE, general_judge_metric
 from tests.eval.loader import DOMAIN_INPUTS, load_split
 from tests.eval.test_eval import code_metric, general_metric, math_metric
 
@@ -90,9 +92,6 @@ def _build(
     return _PROGRAMS[domain](), load_split(dataset, "holdout"), metric, label, dataset
 
 
-_ALL_ROLES = ("router", "math", "code", "general", "judge")
-
-
 def _set_per_role_lm(domain: str, lm: str | None) -> None:
     """Override the role-specific LM via the same env vars ``app/llm.py`` reads."""
     if not lm:
@@ -103,13 +102,60 @@ def _set_per_role_lm(domain: str, lm: str | None) -> None:
 
 
 def _pin_temperature(temperature: float) -> None:
-    """Pin every role's sampling temperature for a reproducible eval.
+    """Pin every role's sampling temperature to reduce run-to-run noise.
 
     Each domain is evaluated under its own role LM (as in serving); the judge
     role is pinned too so a judged score does not add sampling noise.
     """
-    for role in _ALL_ROLES:
+    for role in ROLES:
         os.environ[f"DSPY_LM_{role.upper()}_TEMPERATURE"] = str(temperature)
+
+
+def disable_fallbacks() -> None:
+    """Score one model. A fallback that quietly answers for it would be recorded
+    under its name."""
+    for role in ROLES:
+        os.environ[f"DSPY_LM_{role.upper()}_FALLBACKS"] = ""
+
+
+def evaluate_items(
+    program: Callable[..., dspy.Prediction],
+    examples: list[dspy.Example],
+    metric: Callable[..., float],
+    num_threads: int = 4,
+) -> list[tuple[dspy.Example, float]]:
+    """``(example, score)`` per item; raises if any item could not be answered.
+
+    ``dspy.Evaluate`` scores an exception as a wrong answer and tolerates nine of
+    them, so an outage or a rate limit would read as a worse model. Only output the
+    adapter cannot parse is the model's own failure, and scores 0.
+    """
+    errors: list[Exception] = []
+
+    def answer(**inputs: object) -> dspy.Prediction:
+        try:
+            return program(**inputs)
+        except UNPARSEABLE:
+            return dspy.Prediction()
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    def grade(example: dspy.Example, prediction: dspy.Prediction, *_: object) -> float:
+        try:
+            return metric(example, prediction)
+        except Exception as exc:  # e.g. the judge model is unreachable
+            errors.append(exc)
+            raise
+
+    evaluator = dspy.Evaluate(
+        devset=examples, num_threads=num_threads, display_progress=False, max_errors=1
+    )
+    try:
+        outcome = evaluator(answer, metric=grade)
+    except Exception as exc:
+        raise (errors[0] if errors else exc) from None
+    return [(example, float(score or 0.0)) for example, _prediction, score in outcome.results]
 
 
 def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -131,6 +177,7 @@ def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, flo
 
 
 MAX_REPORTED_FAILURES = 25
+COMPILED_DIR = REPO_ROOT / "compiled"
 
 
 def run_domain(
@@ -140,33 +187,34 @@ def run_domain(
     *,
     grader: str | None = None,
     gate: str = "point",
+    compiled: bool = False,
 ) -> dict[str, object]:
     program, examples, metric, label, dataset = _build(domain, grader)
+    if compiled:
+        path = COMPILED_DIR / f"{domain}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} does not exist; run scripts/optimize.py first")
+        program.load(str(path))
     n = len(examples)
-    evaluator = dspy.Evaluate(devset=examples, num_threads=num_threads, display_progress=False)
     # Run under the domain's own role LM, exactly as serving does. Without this
     # every domain would silently run on the ambient (general-role) model and
     # `--lm` would only take effect for `general`.
     lm = get_lm(domain)
     with dspy.context(lm=lm):
-        outcome = evaluator(program, metric=metric)
+        scored = evaluate_items(program, examples, metric, num_threads)
     # Count from the per-item results rather than back-deriving from the rounded
     # percentage; every metric here is 0/1 per item.
-    scores = [float(score or 0.0) for _example, _prediction, score in outcome.results]
-    successes = sum(1 for s in scores if s >= 1.0)
+    successes = sum(1 for _example, s in scored if s >= 1.0)
     score = successes / n if n else 0.0
     lo, hi = wilson_interval(successes, n)
     inputs = DOMAIN_INPUTS[dataset]
-    failures = [
-        str(getattr(example, inputs[0], ""))[:160]
-        for (example, _prediction, _score), s in zip(outcome.results, scores, strict=True)
-        if s < 1.0
-    ]
+    failures = [str(getattr(example, inputs[0], ""))[:160] for example, s in scored if s < 1.0]
     gated_value = lo if gate == "lower" else score
     return {
         "domain": domain,
         "split": "holdout",
         "dataset": dataset,
+        "program": "compiled" if compiled else "baseline",
         "metric": label,
         "lm": getattr(lm, "model", "unknown"),
         "n": n,
@@ -188,7 +236,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--domain",
-        choices=["math", "code", "general", "all"],
+        choices=[*_PROGRAMS, "all"],
         default="all",
         help="Which domain to evaluate. 'all' runs every gold dataset.",
     )
@@ -214,7 +262,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--temperature",
         type=float,
         default=0.0,
-        help="Sampling temperature pinned for a reproducible eval (default 0.0).",
+        help="Sampling temperature pinned to reduce run-to-run noise (default 0.0).",
     )
     parser.add_argument(
         "--code-metric",
@@ -234,34 +282,41 @@ def main(argv: Iterable[str] | None = None) -> int:
         default="point",
         help="Gate on the point estimate, or on the 95%% Wilson lower bound.",
     )
+    parser.add_argument(
+        "--compiled",
+        action="store_true",
+        help="Score compiled/<domain>.json instead of the uncompiled program.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    graders = {"math": None, "code": args.code_metric, "general": args.general_metric}
+    graders = {"code": args.code_metric, "general": args.general_metric}
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    domains = ["math", "code", "general"] if args.domain == "all" else [args.domain]
+    domains = list(_PROGRAMS) if args.domain == "all" else [args.domain]
     for d in domains:
         _set_per_role_lm(d, args.lm)
     _pin_temperature(args.temperature)
+    disable_fallbacks()
     configure_dspy(enable_mlflow=bool(os.environ.get("MLFLOW_TRACKING_URI")))
 
     results: list[dict[str, object]] = []
     setup_failed = False
     for domain in domains:
+        threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[domain]
         try:
-            threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[domain]
             result = run_domain(
                 domain,
                 threshold=threshold,
                 num_threads=args.num_threads,
-                grader=graders[domain],
+                grader=graders.get(domain),
                 gate=args.gate,
+                compiled=args.compiled,
             )
         except Exception as exc:
             result = {
                 "domain": domain,
                 "n": 0,
                 "score": 0.0,
-                "threshold": DEFAULT_THRESHOLDS[domain],
+                "threshold": threshold,
                 "passed": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }

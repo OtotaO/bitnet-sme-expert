@@ -92,7 +92,7 @@ make optimize-math-gepa         # GEPA reflection loop
 ```
 
 Compiled programs land in `compiled/<domain>.json` and are auto-loaded at
-startup by `app/llm.py`. Re-running the optimizer rotates them in place — no
+startup by `app/experts/base_expert.py`. Re-running the optimizer rotates them in place — no
 deploy needed beyond restarting the process.
 
 ### 3. Weight adaptation — fine-tuning
@@ -129,9 +129,9 @@ reasoning.
 The `MathExpert` in this repo is built with this asymmetry in mind. It uses
 `dspy.ReAct` with sympy tools and a deterministic sympy fast-path *before* the
 LLM gets involved. The LLM picks the strategy and explains the answer; the
-math itself is offloaded. That's the pattern that lets a small model match a
-big one on math benchmarks — not because the model is better, but because the
-program structure does work the model would otherwise have to do.
+math itself is offloaded. That is what gives a small model a chance against a
+big one on this kind of task: the program does work the model would otherwise
+have to do. This repo has not measured that comparison.
 
 ## Recommended deployment: hybrid by role
 
@@ -156,7 +156,7 @@ Hybrid as above: 0.25-0.35x cost  /  0.4-0.6x latency
 All-local     : 0.05x cost  /  0.7x latency  /  noticeable quality drop on GeneralExpert
 ```
 
-These are rough; actual numbers depend on your provider mix, GPU, and traffic
+These are guesses for planning, not measurements; actual numbers depend on your provider mix, GPU, and traffic
 shape. The point is that the hybrid captures most of the cost win without
 giving up the quality where it matters.
 
@@ -182,22 +182,29 @@ A worked example for the `MathExpert` lane:
    the score from the JSON artifact (`eval-results.json`) the workflow uploads.
 
 3. **Bring up the BitNet server.** `./scripts/bitnet_setup.sh && ./scripts/bitnet_serve.sh`.
-   Re-run the workflow with `--field lm=openai/bitnet` — expect a drop.
+   Export the four variables from step 1 of [the three knobs](#the-three-knobs), then
+   score it from the same machine (GitHub's runners cannot reach your localhost):
+
+   ```bash
+   uv run python scripts/run_eval.py --domain math --lm openai/bitnet
+   ```
+
+   Expect a drop.
 
 4. **Compile with GEPA.** `make optimize-math-gepa`. The
-   resulting `compiled/math.json` is auto-loaded next start. Open a PR with
-   the compiled artifact and re-run eval with `--field pr_number=<n>` so the
-   score lands as a comment on the PR. This is usually where you recover
-   most of the gap.
+   resulting `compiled/math.json` is auto-loaded next start. `compiled/` is
+   gitignored, so what you commit is the receipt it writes under
+   `eval/receipts/`. Score the compiled program with
+   `scripts/run_eval.py --domain math --lm openai/bitnet --compiled`.
 
 5. **(Optional) Fine-tune the base.** If GEPA leaves you short, train a LoRA
    on the same dataset via `app/services/fine_tuning.py`, then quantize to
    1.58-bit using BitDistiller. Repeat steps 3-4 with the new weights.
 
-6. **Lock the eval in CI.** The `eval.yml` workflow can be wired into branch
-   protection (require successful eval before merge) once your gold dataset
-   and thresholds are stable. Until then, run it manually on PRs that touch
-   programs, signatures, or compiled artifacts.
+6. **Lock the eval in CI.** `eval.yml` runs on every PR to `main` once the
+   repository has an `OPENAI_API_KEY` secret, and skips without one. Running
+   `branch-protection.yml` makes it a required check. It scores the uncompiled
+   program, since compiled artifacts are not in git.
 
 ## What "incompressible" actually means here
 

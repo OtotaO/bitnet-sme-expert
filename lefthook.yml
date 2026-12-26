@@ -1,6 +1,5 @@
-# BILLING-IMMUNE LOCAL CI GATE — mirrors Makefile (lint + test).
-# GitHub Actions is billing-blocked account-wide; these hooks run the same gate
-# locally at git time (zero CI minutes). Activate once: `lefthook install`.
+# Local copy of the CI gate (Makefile lint + test), run at git time.
+# Activate once: `lefthook install`.
 # Bypass: --no-verify (sparingly).
 pre-commit:
   parallel: false

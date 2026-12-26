@@ -12,34 +12,51 @@ HTTP for remote clients:
     uv run dspy-sme-mcp                                # stdio
     uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 
-Requires the ``[mcp]`` extra: ``uv sync --extra mcp``.
+Requires the ``[mcp]`` extra: ``uv sync --inexact --extra mcp``.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from typing import Any
+
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.schemas.base import ExpertDomain
+from app.schemas.request import MAX_QUESTION_LEN
 from app.services.expert_service import ExpertService
+
+logger = logging.getLogger(__name__)
 
 mcp = FastMCP("dspy-sme-expert")
 
 _LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 
 _service: ExpertService | None = None
+# Hosts often send several calls at once right after connecting.
+_service_lock = asyncio.Lock()
 
 # Valid domain strings for the ``domain`` argument, surfaced in error messages.
 _DOMAINS = tuple(d.value for d in ExpertDomain)
 
 
+def _tool_error(exc: Exception) -> ToolError:
+    # Provider messages can quote keys, endpoints and prompts: log, don't send.
+    logger.error("mcp.ask_expert.failed", exc_info=exc)
+    return ToolError(f"The expert failed ({type(exc).__name__}).")
+
+
 async def _get_service() -> ExpertService:
     """Build the expert service once, lazily, on first tool call."""
     global _service  # noqa: PLW0603 — lazy module-level singleton
-    if _service is None:
-        from app.bootstrap import build_expert_service
+    async with _service_lock:
+        if _service is None:
+            from app.bootstrap import build_expert_service
 
-        _service = await build_expert_service()
+            _service = await build_expert_service()
     return _service
 
 
@@ -54,6 +71,9 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
     if domain is not None and domain not in _DOMAINS:
         return f"Unknown domain {domain!r}. Valid: {', '.join(_DOMAINS)} (or omit to auto-route)."
 
+    if not question.strip() or len(question) > MAX_QUESTION_LEN:
+        return f"The question must be 1 to {MAX_QUESTION_LEN} characters long."
+
     service = await _get_service()
     try:
         expert, _domain, _confidence = await service.select_expert(
@@ -61,13 +81,17 @@ async def ask_expert(question: str, domain: str | None = None) -> str:
         )
     except LookupError:
         return "No experts are available."
-
-    result = await expert.generate(question, context={})
+    except Exception as exc:  # the router is a model call too
+        raise _tool_error(exc) from None
+    try:
+        result = await expert.generate(question, context={})
+    except Exception as exc:
+        raise _tool_error(exc) from None
     return str(result.get("response", ""))
 
 
 @mcp.tool()
-async def list_experts() -> list[dict]:
+async def list_experts() -> list[dict[str, Any]]:
     """List the registered domain experts and the model each is backed by."""
     service = await _get_service()
     return await service.list_experts()

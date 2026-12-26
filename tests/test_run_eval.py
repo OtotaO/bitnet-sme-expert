@@ -68,10 +68,10 @@ def test_wilson_interval_saturated_and_empty() -> None:
 def test_pin_temperature_sets_all_roles(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
-    for role in run_eval._ALL_ROLES:
+    for role in run_eval.ROLES:
         monkeypatch.delenv(f"DSPY_LM_{role.upper()}_TEMPERATURE", raising=False)
     run_eval._pin_temperature(0.0)
-    assert all(os.environ[f"DSPY_LM_{r.upper()}_TEMPERATURE"] == "0.0" for r in run_eval._ALL_ROLES)
+    assert all(os.environ[f"DSPY_LM_{r.upper()}_TEMPERATURE"] == "0.0" for r in run_eval.ROLES)
 
 
 def test_build_selects_dataset_per_grader() -> None:
@@ -123,3 +123,111 @@ def test_lower_bound_gate_is_stricter_than_point(monkeypatch: pytest.MonkeyPatch
     assert point["passed"] is True
     assert lower["passed"] is False
     assert lower["ci95"][0] < 0.6 <= lower["score"]
+
+
+def test_compiled_flag_scores_the_compiled_program(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The README sent people to a command that never loaded compiled programs."""
+    import dspy
+
+    class Program(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict("question -> answer")
+
+    compiled = Program()
+    compiled.predict.demos = [{"question": "q", "answer": "a"}]
+    compiled.save(str(tmp_path / "math.json"))
+
+    scored: list[Program] = []
+
+    def record(program: Program, *_: object) -> list[object]:
+        scored.append(program)
+        return []
+
+    monkeypatch.setattr(run_eval, "COMPILED_DIR", tmp_path)
+    monkeypatch.setattr(run_eval, "evaluate_items", record)
+    monkeypatch.setattr(
+        run_eval, "_build", lambda *_: (Program(), [object()], lambda *_: True, "sympy", "math")
+    )
+
+    assert run_eval.run_domain("math", 0.5, 1)["program"] == "baseline"
+    result = run_eval.run_domain("math", 0.5, 1, compiled=True)
+    assert result["program"] == "compiled"
+    assert [len(p.predict.demos) for p in scored] == [0, 1]
+
+    with pytest.raises(FileNotFoundError, match=r"optimize\.py"):
+        run_eval.run_domain("code", 0.5, 1, compiled=True)
+
+
+def test_receipt_table_is_not_stale_just_because_a_day_passed(tmp_path: Path) -> None:
+    """``--check`` runs in CI; comparing against today's date would fail it daily."""
+    from scripts import write_eval_receipt as receipts
+
+    readme = tmp_path / "README.md"
+    data = tmp_path / "receipts"
+    data.mkdir()
+    (data / "math-x.json").write_text('{"domain": "math", "baseline": 0.6}')
+    rows = receipts.render_block(receipts._load_receipts(data), "2020-01-01")
+    readme.write_text(f"{receipts.BEGIN}\n{rows}\n{receipts.END}\n")
+    args = ["--readme", str(readme), "--receipts-dir", str(data), "--check"]
+    assert receipts.main(args) == 0
+
+    (data / "math-x.json").write_text('{"domain": "math", "baseline": 0.7}')
+    assert receipts.main(args) == 1
+
+
+def _items(n: int) -> list[object]:
+    import dspy
+
+    return [dspy.Example(question=str(i)).with_inputs("question") for i in range(n)]
+
+
+def test_one_unanswered_item_fails_the_run() -> None:
+    """Up to nine provider errors used to be scored as wrong answers."""
+    import dspy
+
+    def program(question: str) -> dspy.Prediction:
+        if question == "3":
+            raise TimeoutError("provider down")
+        return dspy.Prediction(answer="ok")
+
+    with pytest.raises(TimeoutError, match="provider down"):
+        run_eval.evaluate_items(program, _items(5), lambda *_: 1.0)
+
+    def judge_down(*_: object) -> float:
+        raise ConnectionError("judge down")
+
+    with pytest.raises(ConnectionError, match="judge down"):
+        run_eval.evaluate_items(lambda **_: dspy.Prediction(), _items(2), judge_down)
+
+
+def test_unparseable_output_is_a_wrong_answer_not_an_outage() -> None:
+    import dspy
+    from dspy.utils.exceptions import AdapterParseError
+    from pydantic import TypeAdapter
+
+    def program(question: str) -> dspy.Prediction:
+        if question == "0":
+            raise AdapterParseError(
+                "ChatAdapter", dspy.Signature("question -> answer"), "gibberish"
+            )
+        if question == "1":  # what DSPy raises for `confidence: high`
+            TypeAdapter(float).validate_python("high")
+        return dspy.Prediction(answer="ok")
+
+    scored = run_eval.evaluate_items(
+        program, _items(3), lambda _ex, pred: float(getattr(pred, "answer", "") == "ok")
+    )
+    assert [score for _example, score in scored] == [0.0, 0.0, 1.0]
+
+
+def test_eval_never_uses_a_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import llm
+
+    monkeypatch.setenv("DSPY_LM_MATH_FALLBACKS", "openai/stronger")
+    for role in run_eval.ROLES:
+        monkeypatch.setenv(f"DSPY_LM_{role.upper()}_FALLBACKS", "openai/stronger")
+    run_eval.disable_fallbacks()
+    assert all(llm._resolve_spec(role).fallbacks == () for role in run_eval.ROLES)

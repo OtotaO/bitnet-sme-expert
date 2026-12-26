@@ -56,7 +56,7 @@ Modal-hosted base or BitNet.
 ```mermaid
 graph TB
     A[Client] --> B[FastAPI<br/>app.main]
-    B --> C[Auth + Logging + Rate-limit<br/>middleware]
+    B --> C[Route: auth + rate limit<br/>per-route dependencies]
     C --> D[ExpertService]
     D --> E[RouterProgram<br/>dspy.ChainOfThought]
     E --> F{domain}
@@ -153,18 +153,21 @@ make optimize-math-gepa
 ```
 
 `MIPROv2 (auto=light)` is a solid default for our small (~50-example) train sets
-and is what produced the committed +0.18 math win. For instruction-heavy gains,
+and is what produced the committed +0.18 on math. For instruction-heavy gains,
 **GEPA** (reflective prompt evolution, an ICLR 2026 result reported to beat
 MIPROv2 by >10% on such tasks) is the stronger lever and is worth preferring as
 the gold sets grow — especially if you have its metric return short natural-language
 feedback, which is where its edge comes from.
 
-Compiled programs are loaded automatically at startup. To re-run the eval
-harness against the compiled programs:
+Compiled programs are loaded automatically at startup. The eval scores the
+program as written unless you ask for the compiled one:
 
 ```bash
-RUN_EVAL=1 uv run pytest tests/eval -v -s
+uv run python scripts/run_eval.py --domain math --lm openai/gpt-4o-mini --compiled
 ```
+
+`compiled/` is gitignored, so it is not in the Docker image either: mount it at
+`/app/compiled`.
 
 ## Eval gate & receipts
 
@@ -180,10 +183,12 @@ can't be an overfit-to-the-eval-set artifact (`tests/eval/loader.py`):
 
 `scripts/optimize.py` compiles on `train` and scores on `holdout`, writing a
 dated receipt to `eval/receipts/<domain>-<optimizer>.json` (baseline, compiled,
-delta, LM, split sizes). The `Eval` workflow runs `scripts/run_eval.py` against
-the holdout set on every PR to `main` as a required check (see
-`.github/workflows/eval.yml`). Eval is pinned to `temperature=0` so scores are
-reproducible.
+delta, 95% intervals, LM, split sizes). The `Eval` workflow runs
+`scripts/run_eval.py` against the holdout set on every PR to `main` (see
+`.github/workflows/eval.yml`), **if the repository has an `OPENAI_API_KEY`
+secret; without one it skips and passes**, so a green check alone does not mean a
+score was measured. Eval is pinned to `temperature=0`, which reduces run-to-run
+noise but does not make a hosted model deterministic.
 
 **Graders.** Each domain has a cheap deterministic grader and, where that one is
 too lenient, a stricter one:
@@ -230,9 +235,9 @@ models are perfect.
 
 > **What has and hasn't been measured.** The table above predates the `exec`
 > code grader and the word-anchored `needle` grader (which no longer counts
-> `Ag` inside "image" as a hit). The first scores under those graders come from
-> the `Eval` workflow on the PR that introduced them; no number for them is
-> claimed here until a receipt is committed. The `judge` grader and `--gate
+> `Ag` inside "image" as a hit). Neither has a recorded score: no provider key was
+> available when they were added, and none is claimed here until a receipt is
+> committed. The `judge` grader and `--gate
 > lower` are implemented and unit-tested offline but have no recorded run yet.
 > General will likely still saturate under any grader: its questions are
 > closed-book trivia, so the fix there is a harder gold set, not a better judge.
@@ -243,13 +248,12 @@ MIPROv2 (`auto=light`) compile — math (`eval/receipts/math-miprov2.json`):
 | --- | ---: | ---: | ---: |
 | math | 0.62 | 0.80 | **+0.18** |
 
-**A real, reproducible win** on the held-out set (50 train / 50 holdout,
-`gpt-4o-mini`, temp 0). Worth noting *why* this is trustworthy: the first
-committed receipt for this domain was a **−0.13** on the earlier 15-item holdout
-— MIPROv2 looked like it *hurt*. That was a small-sample artifact; on the larger
-gold set the optimizer genuinely lifts math from 0.62 to 0.80. We kept the
-negative receipt while it stood (project policy: never massage a non-positive
-delta) and replaced it only when a bigger, honest measurement superseded it.
+A **+0.18 gain in one run** on the held-out set (50 train / 50 holdout,
+`gpt-4o-mini`, temp 0). At N=50 the 95% intervals, 0.48–0.74 and 0.67–0.89,
+overlap, and it has not been repeated with other seeds: promising, not settled.
+The first committed receipt for this domain was a **−0.13** on the earlier
+15-item holdout, where a swing that size is two questions. It stood until the
+larger measurement replaced it, and remains in git history.
 `code` and `general` were not compiled: their substring metrics saturated the
 holdout at 1.00, leaving no measurable headroom. Code now has that headroom to
 measure — `make optimize-code-exec` compiles against the execution grader.
@@ -278,21 +282,24 @@ The 30-second version:
 
 ```bash
 export HF_TOKEN=hf_...
-export DSPY_LM_GENERAL="huggingface/auto/meta-llama/Llama-3.3-70B-Instruct"
+export DSPY_LM_GENERAL="huggingface/meta-llama/Llama-3.3-70B-Instruct"
 ```
 
 **Modal-hosted vLLM** — specific HF base on a specific GPU, scales to zero:
 
 ```bash
-modal deploy scripts/modal_serve.py    # one shot
+export MODEL_NAME="Qwen/Qwen2.5-Coder-32B-Instruct"
+export API_KEY="$(openssl rand -hex 16)"   # required; clients must send it
+modal deploy scripts/modal_serve.py
 export DSPY_LM_CODE="openai/Qwen/Qwen2.5-Coder-32B-Instruct"
 export DSPY_LM_CODE_API_BASE="https://<workspace>--dspy-sme-vllm-serve.modal.run/v1"
 # API_KEY_ENV names the env var holding the key (app/llm.py reads it indirectly):
 export DSPY_LM_CODE_API_KEY_ENV="MODAL_VLLM_KEY"
-export MODAL_VLLM_KEY="$YOUR_MODAL_KEY"
+export MODAL_VLLM_KEY="$API_KEY"
 ```
 
-**Modal-hosted fine-tuning** — Unsloth + TRL on H100, adapter pushed to HF Hub:
+**Modal-hosted fine-tuning** — Unsloth + TRL on H100, adapter pushed to HF Hub
+(merge it into the base before serving; see the deployment guide):
 
 ```bash
 modal run scripts/modal_finetune.py::train \
@@ -343,6 +350,10 @@ on llama.cpp drops into the same `openai/`-compatible provider slot.)
 
 ## Observability
 
+`/metrics` serves Prometheus metrics. With several workers, each scrape reaches
+only one of them unless `PROMETHEUS_MULTIPROC_DIR` names an empty directory they
+can share; the production image sets it.
+
 Set `MLFLOW_TRACKING_URI` (or run `docker compose up mlflow`) to enable
 `mlflow.dspy.autolog()`. Every module call at serve/eval time produces an
 OpenTelemetry span you can inspect in the MLflow UI.
@@ -370,13 +381,22 @@ truth regardless of whether MLflow is configured.
 | GET  | `/api/v1/training/status/{job_id}` | Fine-tuning job status (experimental) |
 | GET  | `/api/v1/training/jobs` | List fine-tuning jobs (experimental) |
 
-`POST /api/v1/query`, `/api/v1/query/stream`, `/api/v1/collaborate`, and
-`POST /v1/chat/completions` share `RATE_LIMIT` (default `100/minute`).
-`GET /health` is `60/minute`. `ENABLE_RATE_LIMITING=false` turns those limits
-off. A route with no limiter decorator — fine-tuning, `/metrics`,
-`/api/v1/experts`, and the rest — is not rate-limited. Fine-tuning routes
-require a role (`admin` to start a job, `admin` or `operator` to read status);
-`/query` does not.
+`POST /api/v1/query`, `/api/v1/query/stream`, `/api/v1/collaborate`,
+`/api/v1/feedback` and `POST /v1/chat/completions` each allow `RATE_LIMIT`
+(default `100/minute`) per client IP. `GET /health` is `60/minute`.
+`ENABLE_RATE_LIMITING=false` turns those limits off. The other routes are not
+rate-limited. Two deployment notes: without `REDIS_URL` every worker process
+counts separately, and behind a reverse proxy uvicorn needs
+`FORWARDED_ALLOW_IPS` set to the proxy's address, or all clients look like one.
+
+**Authentication.** Fine-tuning routes require a role (`admin` to start a job,
+`admin` or `operator` to read status). The question-answering routes are open
+unless `REQUIRE_AUTH_FOR_QUERIES=true`, which then requires a bearer token (an
+HS256 JWT signed with `JWT_SECRET_KEY`, with `exp`). `ENVIRONMENT=staging` and
+`production` always enforce roles and refuse to start with a missing, placeholder
+or short secret. Everything is configured by environment variables; see
+[`.env.example`](.env.example) and
+[`.env.production.example`](.env.production.example).
 
 Interactive docs at `/docs` (Swagger) and `/redoc`.
 
@@ -416,7 +436,7 @@ them. Built on the official `mcp` SDK; install the extra and run over stdio, or
 over streamable HTTP for remote clients:
 
 ```bash
-uv sync --extra mcp
+uv sync --inexact --extra mcp
 uv run dspy-sme-mcp                                # stdio (local hosts)
 uv run dspy-sme-mcp --transport streamable-http    # http://127.0.0.1:8765/mcp
 ```
@@ -447,12 +467,14 @@ app/
 │   ├── signatures.py
 │   ├── router.py
 │   ├── math_module.py
+│   ├── safe_math.py         Expression parser + sympy operations (never `eval`)
+│   ├── math_worker.py       Killable subprocesses that run them
 │   ├── code_module.py
 │   └── general_module.py
 ├── experts/                 Thin wrappers exposing the API contract (see experts/README.md)
 ├── services/                ExpertService (routing, collaborate, fine-tuning)
 ├── api/endpoints/           FastAPI routes (core + fine_tuning)
-├── middleware/              CORS, logging, errors (auth is per-route, see auth.py)
+├── middleware/              Request logging, errors (auth is per-route, see auth.py)
 ├── schemas/                 Pydantic v2 request/response models
 ├── models/                  Abstract expert base, training + feedback ORM models
 ├── retrieval/               Optional hybrid RAG (LanceDB + BGE), [rag] extra
@@ -466,7 +488,7 @@ scripts/
 ├── bitnet_serve.sh          Run the llama-server
 └── bitnet_demo.sh           Measure local tok/s (writes a receipt)
 tests/
-├── test_experts.py          Wiring smoke tests (no LM)
+├── test_*.py                Unit and end-to-end tests (no provider key needed)
 └── eval/                    loader (train/holdout split) + gold sets + metrics (RUN_EVAL=1)
 eval/receipts/               Committed optimizer/throughput receipts
 compiled/                    Optimized programs land here (gitignored)

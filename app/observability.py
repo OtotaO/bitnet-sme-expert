@@ -83,24 +83,40 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-def configure_logging(level: int = logging.INFO) -> None:
-    """Configure root logger with a JSON formatter."""
+class RequestIdFilter(logging.Filter):
+    """Expose the current request id to the plain-text format."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not hasattr(record, "request_id"):
+            record.request_id = get_request_id()
+        return True
+
+
+TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"
+
+
+def configure_logging(level: int = logging.INFO, *, json_format: bool = True) -> None:
+    """Send root logging to stderr as JSON lines, or as plain text."""
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 
     handler = logging.StreamHandler()
-    handler.setFormatter(JsonLogFormatter())
+    if json_format:
+        handler.setFormatter(JsonLogFormatter())
+    else:
+        handler.addFilter(RequestIdFilter())
+        handler.setFormatter(logging.Formatter(TEXT_FORMAT))
 
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
 
 
-def set_request_id(request_id: str) -> contextvars.Token:
+def set_request_id(request_id: str) -> contextvars.Token[str]:
     """Set request id in context and return token for reset."""
     return _request_id_ctx.set(request_id)
 
 
-def reset_request_id(token: contextvars.Token) -> None:
+def reset_request_id(token: contextvars.Token[str]) -> None:
     """Reset request id context variable."""
     _request_id_ctx.reset(token)
 
@@ -110,27 +126,26 @@ def get_request_id() -> str:
     return _request_id_ctx.get()
 
 
-def normalized_path(raw_path: str) -> str:
-    """Reduce high-cardinality path labels for metrics."""
-    if raw_path.startswith("/api/v1"):
-        segments = raw_path.split("/")
-        if len(segments) >= 4:
-            return "/".join(segments[:4])
-    return raw_path
+_KNOWN_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+UNMATCHED_ROUTE = "unmatched"
 
 
 def observe_http_request(method: str, path: str, status_code: int, elapsed_s: float) -> None:
-    """Record HTTP request metrics."""
+    """Record HTTP request metrics.
+
+    ``path`` must be a route *template* (or ``UNMATCHED_ROUTE``), never the raw
+    URL: each distinct label value is a time series kept forever, so a client
+    probing random paths would otherwise grow memory without bound.
+    """
     status_label = str(status_code)
-    metric_path = normalized_path(path)
-    REQUEST_LATENCY_SECONDS.labels(
-        method=method, path=metric_path, status_code=status_label
-    ).observe(elapsed_s)
-    HTTP_REQUEST_TOTAL.labels(method=method, path=metric_path, status_code=status_label).inc()
+    if method not in _KNOWN_METHODS:
+        method = "OTHER"
+    REQUEST_LATENCY_SECONDS.labels(method=method, path=path, status_code=status_label).observe(
+        elapsed_s
+    )
+    HTTP_REQUEST_TOTAL.labels(method=method, path=path, status_code=status_label).inc()
     if status_code >= 500:
-        HTTP_REQUEST_ERRORS_TOTAL.labels(
-            method=method, path=metric_path, status_code=status_label
-        ).inc()
+        HTTP_REQUEST_ERRORS_TOTAL.labels(method=method, path=path, status_code=status_label).inc()
 
 
 def record_domain_outcome(domain: str, success: bool) -> None:

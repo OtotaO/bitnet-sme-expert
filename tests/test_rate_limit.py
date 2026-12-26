@@ -1,4 +1,4 @@
-"""HTTP tests that the paid routes actually enforce RATE_LIMIT.
+"""HTTP tests that the limited routes actually enforce RATE_LIMIT.
 
 The decorators were already on the handlers. ``ENABLE_RATE_LIMITING`` was not
 read, so the documented off switch did nothing and nothing asserted a 429.
@@ -15,10 +15,11 @@ from app.config import settings
 from app.limiter import limiter
 
 _MATH = {"question": "What is 2 + 2?", "domain": "math"}
-_PAID: tuple[tuple[str, dict], ...] = (
+_LIMITED: tuple[tuple[str, dict], ...] = (
     ("/api/v1/query", _MATH),
     ("/api/v1/query/stream", _MATH),
     ("/api/v1/collaborate", {"question": "What is 2 + 2?", "domains": ["math"]}),
+    ("/api/v1/feedback", {"query_id": "qry_1", "rating": 5}),
     (
         "/v1/chat/completions",
         {"model": "sme-math", "messages": [{"role": "user", "content": "What is 2 + 2?"}]},
@@ -35,8 +36,8 @@ def tight_limit(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     limiter.reset()
 
 
-def test_paid_endpoints_return_429(client: TestClient, tight_limit: None) -> None:
-    for path, body in _PAID:
+def test_limited_endpoints_return_429(client: TestClient, tight_limit: None) -> None:
+    for path, body in _LIMITED:
         limiter.reset()
         first = client.post(path, json=body)
         assert first.status_code == 200, (path, first.status_code, first.text)

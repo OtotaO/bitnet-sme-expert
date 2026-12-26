@@ -2,7 +2,7 @@
 
 > A living document. It states what this project is for, why it should exist,
 > how we'll know it's working, and what is explicitly out of scope. Last
-> reviewed 2026-12-09.
+> reviewed 2026-12-26.
 
 ## North star
 
@@ -28,8 +28,9 @@ them. That is also the moat, and it is deliberately the hard part to copy.
 1. **Honesty engineering.** A committed train/holdout split (not a runtime
    shuffle), a CI gate scored on held-out data, and committed receipts under
    `eval/receipts/` — *including non-positive deltas*. The first committed
-   optimizer receipt is a −0.13 result, kept on purpose. A doctored win is worth
-   less than a recorded loss.
+   optimizer receipt was a −0.13 result; it stood until a larger holdout
+   replaced it, and is in git history. A doctored win is worth less than a
+   recorded loss.
 2. **DSPy self-optimization as a first-class loop**, not a one-off prompt: a
    metric, a gold set, MIPROv2/GEPA compilation, a persisted compiled artifact
    loaded at startup.
@@ -44,7 +45,7 @@ should compound that, not chase novelty.
 ## Strategy
 
 The engineering substrate is largely built and sound (real DSPy modules, clean
-per-role LM routing, a working eval gate, a properly-sandboxed code path). The
+per-role LM routing, a working eval gate, an opt-in code sandbox). The
 leverage now is **credibility and distribution, not more features**:
 
 - Make the eval signal *trustworthy* (large enough holdouts, deterministic
@@ -69,9 +70,10 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
    **Remaining:** commit receipts for the new graders (none has a recorded run
    yet); a harder `general` set — trivia saturates under any grader; make the
    lower-bound gate the default once scores clear thresholds with margin.
-2. **A real optimizer win, recorded.** *(Done — first instance.)*
+2. **A real optimizer win, recorded.** *(One run so far.)*
    `eval/receipts/math-miprov2.json` records MIPROv2-light lifting math from 0.62
-   to 0.80 (**+0.18**) on the 50-item holdout at temp 0. **Remaining:** confirm
+   to 0.80 (**+0.18**) on the 50-item holdout at temp 0. The 95% intervals overlap, so it
+   is promising rather than settled. **Remaining:** confirm
    stability across ≥3 seeds and extend to other domains once their metrics have
    headroom (code/general still saturate).
 3. **Close the feedback loop.** *(Persistence done.)* `POST /api/v1/feedback`
@@ -79,8 +81,9 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
    `query_id` (and the request id). *Remaining:* nothing reads those rows into
    a compilation set yet.
 4. **Cost-safe by construction.** *(Endpoints done.)* `/query`, `/query/stream`,
-   `/collaborate`, and `/v1/chat/completions` enforce `RATE_LIMIT` when
-   `ENABLE_RATE_LIMITING` is on (the default). *Remaining:* a per-run eval
+   `/collaborate`, `/feedback` and `/v1/chat/completions` enforce `RATE_LIMIT`
+   when `ENABLE_RATE_LIMITING` is on (the default), shared across workers when
+   `REDIS_URL` is set; `REQUIRE_AUTH_FOR_QUERIES` puts them behind a token. *Remaining:* a per-run eval
    spend ceiling. The eval workflow's only cap today is its 30-minute job
    timeout.
 5. **Measured BitNet receipt.** Replace the third-party tok/s estimate with a
@@ -90,8 +93,8 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
 
 ## Definition of done — "credible reference repo"
 
-- CI fully green, including an eval gate that *actually gates* (it does now,
-  after the score-scale fix) and is statistically meaningful (goal 1).
+- CI fully green, including an eval gate that *actually gates* (it does when the
+  repository has a provider key; without one it skips) and is statistically meaningful (goal 1).
 - Every concrete README/doc claim is backed by code (the optional-feature
   surface — fallback chains, MLflow optimizer tracking, fine-tuning — is either
   implemented or labelled as designed-for, not asserted as present).
@@ -110,7 +113,16 @@ Ordered by leverage. Each is a checkable outcome, not a vibe.
 - **No feature should outrun its eval.** New capability lands with a gold split
   and a metric, or it doesn't land.
 
-## Honest current state (2026-12-09)
+## Honest current state (2026-12-26)
+
+A full audit found that the math tools passed model- and user-supplied text to
+`sympy.sympify`, which is `eval`: a question could run code in the server. They now
+use a parser that never evaluates text, in worker processes that can be killed.
+The same audit found the eval gate has never scored a pull request in CI, because
+the repository has no `OPENAI_API_KEY` secret; the check skips and passes. The
+CHANGELOG lists the rest.
+
+### v3.1 (2026-12-09)
 
 v3.1 turned the service from "an API you call" into something that drops into
 existing tooling: token streaming, an OpenAI-compatible `/v1` surface, MCP over
